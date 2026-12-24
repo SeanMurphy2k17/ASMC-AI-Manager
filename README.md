@@ -278,6 +278,11 @@ python3 manage.py memory import-sources --store DIR      # import them
   macOS and Windows. It only reads them. Each item is stored whole and tagged with the tool that
   wrote it as its mind. Use `--dry-run` first, and `--sources a,b` or `--project PREFIX` to
   narrow it.
+  > **Cursor chat import is untested on a real install.** It was written to Cursor's documented
+  > database layout and passes only against a fake database built to that layout; Cursor was
+  > not installed on the machine it was built on. Run it with `--dry-run` first and check what
+  > it finds. Reports of how it does on a real Cursor install are welcome. (Cursor *rules* files
+  > are plain text and were tested.)
 - Every importer keeps a ledger in the store, so running it again stores only what is new.
 
 ## Several minds, one memory
