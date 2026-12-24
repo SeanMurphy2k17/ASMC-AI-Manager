@@ -6,7 +6,8 @@
 Each assistant message is paired with the message it answered (parent_message_uuid). Everything in both is kept
 whole and labelled: text, thinking, tool calls and their results, injected blocks, and the extracted text of
 attached files; images and other files are named. Nothing is shortened. Each entry carries the time it happened
-and the conversation's name, and is marked as coming from claude.ai, where the model is not recorded.
+and the conversation's name, and is marked as coming from claude.ai, where the model is not recorded. Replies are tagged with mind
+"claude.ai" (or --mind NAME), so a model reading a shared store sees them as another mind's words, not its own.
 A ledger at <store>/claudeai_import.json holds the message ids already stored, so a stopped run continues.
 """
 import argparse
@@ -83,6 +84,7 @@ def main() -> int:
     ap.add_argument("--export", required=True)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--store", default="")
+    ap.add_argument("--mind", default="claude.ai", help="who the replies read as in the memory block (default claude.ai); give your own model's name only if it should take this history as its own words")
     args = ap.parse_args()
     if args.store:
         os.environ["ASMC_STORE_DIR"] = args.store
@@ -110,7 +112,7 @@ def main() -> int:
 
     for i, p in enumerate(todo, 1):
         body = {"situation": p["prompt"], "response": p["answer"], "when": p["ts"],
-                "metadata": {"kind": "exchange", "source": "claude.ai", "platform": "claude.ai", "project": "claude.ai",
+                "metadata": {"kind": "exchange", "source": "claude.ai", "mind": args.mind, "platform": "claude.ai", "project": "claude.ai",
                              "conversation": p["name"], "conversation_uuid": p["conv"], "message_uuid": p["id"],
                              "model": "claude.ai (not recorded in the export)"}}
         status, out = asmc_daemon.call("POST", "/remember", body, timeout=600)

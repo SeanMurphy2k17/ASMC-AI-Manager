@@ -13,12 +13,24 @@ Two layouts:
   --stores-root DIR   one store per mind: requests go to /m/<mind>/<route> and each mind gets DIR/<mind>,
                       opened the first time it is asked for. Minds never see each other's memories.
 
-Listens on 127.0.0.1 only, plus an optional Unix socket. Binding any other address needs both --allow-remote and
---token (every request must then carry "Authorization: Bearer <token>"); put TLS in front of it before it leaves a
-network you trust. Start it in a terminal you keep open; Ctrl+C closes every store cleanly.
+Listens on 127.0.0.1 only, plus an optional Unix socket. Binding any other address needs --allow-remote and a
+token: --token (one shared token) or --tokens (one per user); every request must then carry
+"Authorization: Bearer <token>". Put TLS in front of it before it leaves a network you trust. Start it in a terminal
+you keep open (or as a service); Ctrl+C closes every store cleanly.
 
   asmc_server.py --store ~/asmc-shared --port 8765
   asmc_server.py --stores-root ~/asmc-minds --port 8765 --socket /tmp/asmc.sock
+
+Hosting several people (one store each):
+  asmc_server.py --tokens /srv/asmc/tokens.json --add-user alice      # prints alice's token once; keep it
+  asmc_server.py --stores-root /srv/asmc/stores --tokens /srv/asmc/tokens.json --idle-close 600 \
+                 --max-store-mb 2048 --rate-per-min 120
+  A user's token opens only /m/<their name>/... (and their subagents, <name>/<role>, write in the same store); in the
+  shared layout it fixes which mind they speak as. The token file keeps only a hash of each token, and is read again
+  when it changes, so adding or removing a user needs no restart. --token, if also given, is the host's own token
+  and is not limited. Token users cannot use /export or /viewer, which write to a path on the server.
+  --idle-close closes a store nobody has used for that many seconds (each open store holds a few hundred MB) and
+  opens it again on the next request.
 
 Routes (POST takes a JSON body; GET takes none):
   GET  /health                       {"ok": true, ...}
@@ -37,10 +49,14 @@ Routes (POST takes a JSON body; GET takes none):
 In the per-mind layout every route is under /m/<mind>/.
 """
 import argparse
+import collections
+import contextlib
+import hashlib
 import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import socketserver
@@ -59,38 +75,161 @@ MAX_BODY = 512 * 2**20          # a request body this big is refused (whole exch
 
 class Stores:
     """The open stores, each with its own lock: one request at a time per store (the reading windows are set per
-    request, and ASMC's calls are quick)."""
+    request, and ASMC's calls are quick). Each open store counts the requests using it, so closing an idle store
+    never closes one a request is about to use."""
 
     def __init__(self, shared: str | None, root: str | None, asmc_path: str | None, log):
         self.shared, self.root, self.asmc_path, self.log = shared, root, asmc_path, log
-        self.open: dict = {}
+        self.open: dict = {}          # key -> {"svc", "lock", "users", "last"}
         self.guard = threading.Lock()
 
-    def get(self, mind_for_store: str | None):
+    def key_for(self, mind_for_store: str | None) -> str:
         if self.shared:
-            key = self.shared
-        else:
-            if not mind_for_store:
-                raise LookupError("this server keeps one store per mind: use /m/<mind>/<route>")
-            key = os.path.join(self.root, mind_for_store.split("/")[0])   # a subagent writes in its mind's store
+            return self.shared
+        if not mind_for_store:
+            raise LookupError("this server keeps one store per mind: use /m/<mind>/<route>")
+        return os.path.join(self.root, mind_for_store.split("/")[0])   # a subagent writes in its mind's store
+
+    @contextlib.contextmanager
+    def use(self, mind_for_store: str | None):
+        key = self.key_for(mind_for_store)
         with self.guard:
-            if key not in self.open:
+            e = self.open.get(key)
+            if e is None:
                 svc = MemoryService(key, self.asmc_path, log=self.log)
-                self.open[key] = (svc, threading.Lock())
-            return self.open[key]
+                e = self.open[key] = {"svc": svc, "lock": threading.Lock(), "users": 0, "last": time.time()}
+                self.log(f"opened {key} ({len(self.open)} open)")
+            e["users"] += 1
+        try:
+            with e["lock"]:
+                yield e["svc"]
+                e["last"] = time.time()
+        finally:
+            with self.guard:
+                e["users"] -= 1
+
+    def get(self, mind_for_store: str | None):
+        """Open the store now (used at start, so a store held by another program fails then, not later)."""
+        with self.use(mind_for_store):
+            pass
+
+    def close_idle(self, idle_s: float) -> int:
+        closed = 0
+        with self.guard:
+            for key, e in list(self.open.items()):
+                if e["users"] == 0 and time.time() - e["last"] >= idle_s and key != self.shared:
+                    with e["lock"]:
+                        e["svc"].close()
+                    del self.open[key]
+                    closed += 1
+                    self.log(f"closed {key} after {idle_s:.0f}s idle ({len(self.open)} open)")
+        return closed
 
     def close_all(self):
         with self.guard:
-            for key, (svc, lk) in self.open.items():
-                with lk:
-                    svc.close()
+            for key, e in self.open.items():
+                with e["lock"]:
+                    e["svc"].close()
                 self.log(f"closed {key}")
             self.open.clear()
 
 
-def make_handler(stores: Stores, token: str | None, log):
+def token_hash(tok: str) -> str:
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()
+
+
+class Users:
+    """Per-user tokens from a JSON file: {"users": {"<sha256 of token>": {"mind": "alice", "made": "..."}}}.
+    Read again whenever the file changes."""
+
+    def __init__(self, path: str | None):
+        self.path, self.mtime, self.by_hash = path, None, {}
+        self.lock = threading.Lock()
+
+    def who(self, tok: str) -> str | None:
+        if not self.path or not tok:
+            return None
+        with self.lock:
+            try:
+                m = os.stat(self.path).st_mtime_ns
+            except OSError:
+                m = None
+            if m != self.mtime:
+                self.mtime = m
+                self.by_hash = load_users(self.path)
+            u = self.by_hash.get(token_hash(tok))
+            return u.get("mind") if u else None
+
+
+def load_users(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return (json.load(f) or {}).get("users") or {}
+    except FileNotFoundError:
+        return {}
+
+
+def save_users(path: str, users: dict) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"users": users}, f, indent=1)
+    os.replace(tmp, path)
+
+
+class Limits:
+    """Per-caller request rate (a one-minute window) and per-store size, for hosting other people."""
+
+    def __init__(self, rate_per_min: int, max_store_mb: int):
+        self.rate, self.max_bytes = rate_per_min, max_store_mb * 2**20
+        self.hits: dict = collections.defaultdict(collections.deque)
+        self.sizes: dict = {}          # store -> (when measured, bytes)
+        self.lock = threading.Lock()
+
+    def allow(self, who: str) -> bool:
+        if not self.rate:
+            return True
+        now = time.time()
+        with self.lock:
+            q = self.hits[who]
+            while q and now - q[0] > 60:
+                q.popleft()
+            if len(q) >= self.rate:
+                return False
+            q.append(now)
+            return True
+
+    def store_full(self, store: str) -> int | None:
+        """The store's size in bytes if it is at or over the limit, else None. Measured at most once a minute."""
+        if not self.max_bytes:
+            return None
+        with self.lock:
+            when, size = self.sizes.get(store, (0, 0))
+            if time.time() - when > 60:
+                size = dir_bytes(store)
+                self.sizes[store] = (time.time(), size)
+        return size if size >= self.max_bytes else None
+
+
+def dir_bytes(path: str) -> int:
+    total = 0
+    for dp, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(dp, f)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def make_handler(stores: Stores, token: str | None, log, users: Users | None = None, limits: Limits | None = None):
+    users = users or Users(None)
+    limits = limits or Limits(0, 0)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "asmc-server/1"
+        _user = None
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):          # one line per request, through our log
@@ -126,8 +265,15 @@ def make_handler(stores: Stores, token: str | None, log):
 
         def _route(self, method: str) -> None:
             try:
-                if token and self.headers.get("Authorization", "") != f"Bearer {token}":
+                auth = self.headers.get("Authorization", "")
+                bearer = auth[7:] if auth.startswith("Bearer ") else ""
+                host = bool(token) and secrets.compare_digest(bearer, token)
+                user = None if host else users.who(bearer)
+                self._user = user
+                if (token or users.path) and not host and not user:
                     return self._send(401, {"ok": False, "error": "missing or wrong token"})
+                if not limits.allow(user or "host"):
+                    return self._send(429, {"ok": False, "error": f"over {limits.rate} requests a minute"})
                 body = self._body() if method == "POST" else {}
                 path = self.path.split("?", 1)[0].rstrip("/") or "/"
                 store_mind = None
@@ -141,14 +287,26 @@ def make_handler(stores: Stores, token: str | None, log):
                 mind = (store_mind or body.get("mind") or self.headers.get("X-ASMC-Mind") or "").strip() or None
                 if mind and not MIND_RE.match(mind):
                     return self._send(400, {"ok": False, "error": f"bad mind name {mind!r}"})
+                if user:
+                    # a user's token opens only their own store, and speaks only as them or their subagents
+                    mind = mind or user
+                    if mind.split("/")[0] != user or (store_mind and store_mind.split("/")[0] != user):
+                        return self._send(403, {"ok": False, "error": f"this token belongs to {user!r}"})
+                    if path in ("/export", "/viewer"):
+                        return self._send(403, {"ok": False, "error": f"{path} writes on the server; ask the host"})
                 project = str(body.get("project") or self.headers.get("X-ASMC-Project") or "").strip()
                 if path == "/health":
                     return self._send(200, {"ok": True, "time": now_iso(), "layout":
                                             "shared" if stores.shared else "per-mind",
                                             "store": stores.shared or stores.root})
-                svc, lk = stores.get(store_mind or mind)
-                with lk:
-                    return self._send(200, self._call(svc, method, path, body, mind, project))
+                if user and path in ("/remember", "/journal"):
+                    full = limits.store_full(stores.key_for(store_mind or mind))
+                    if full is not None:
+                        return self._send(507, {"ok": False, "error": f"the store is full ({full // 2**20} MB of "
+                                                f"{limits.max_bytes // 2**20} MB); nothing was stored"})
+                with stores.use(store_mind or mind) as svc:
+                    result = self._call(svc, method, path, body, mind, project)
+                return self._send(200, result)
             except StoreBusy as e:
                 return self._send(409, {"ok": False, "error": str(e)})
             except LookupError as e:
@@ -181,6 +339,8 @@ def make_handler(stores: Stores, token: str | None, log):
                 meta = dict(body.get("metadata") or {})
                 if mind:
                     meta.setdefault("mind", mind)
+                if self._user:
+                    meta["mind"] = mind          # a token user's words are always stored under their own name
                 if project:
                     meta.setdefault("project", project)
                 return svc.remember(str(body.get("situation") or ""), str(body.get("response") or ""), meta,
@@ -197,6 +357,8 @@ def make_handler(stores: Stores, token: str | None, log):
                 meta = dict(body.get("metadata") or {})
                 if mind:
                     meta.setdefault("mind", mind)
+                if self._user:
+                    meta["mind"] = mind
                 if project:
                     meta.setdefault("project", project)
                 return svc.journal(str(body.get("entry") or ""), meta)
@@ -229,7 +391,7 @@ class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer)
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    where = ap.add_mutually_exclusive_group(required=True)
+    where = ap.add_mutually_exclusive_group(required="--add-user" not in sys.argv and "--remove-user" not in sys.argv)
     where.add_argument("--store", help="one store, shared by every mind that connects")
     where.add_argument("--stores-root", help="a folder holding one store per mind (/m/<mind>/...)")
     ap.add_argument("--host", default="127.0.0.1")
@@ -237,16 +399,44 @@ def main() -> int:
     ap.add_argument("--socket", help="also listen on this Unix socket path")
     ap.add_argument("--token", default=os.environ.get("ASMC_SERVER_TOKEN"),
                     help="require Authorization: Bearer <token> (or set ASMC_SERVER_TOKEN)")
-    ap.add_argument("--allow-remote", action="store_true", help="allow a non-loopback --host (needs --token)")
+    ap.add_argument("--tokens", default=os.environ.get("ASMC_SERVER_TOKENS"),
+                    help="a JSON file of per-user tokens (hashes only); each token opens only its user's store")
+    ap.add_argument("--add-user", metavar="NAME", help="add NAME to --tokens, print their new token once, and exit")
+    ap.add_argument("--remove-user", metavar="NAME", help="remove NAME's tokens from --tokens and exit (the store stays)")
+    ap.add_argument("--idle-close", type=float, default=0,
+                    help="close a store unused for this many seconds; it opens again on the next request (0: never)")
+    ap.add_argument("--max-store-mb", type=int, default=0, help="per-user store size limit for writes (0: none)")
+    ap.add_argument("--rate-per-min", type=int, default=0, help="per-user request limit per minute (0: none)")
+    ap.add_argument("--allow-remote", action="store_true", help="allow a non-loopback --host (needs --token or --tokens)")
     ap.add_argument("--asmc-path", default=None, help="the ASMC library folder (default: ./asmc)")
     args = ap.parse_args()
+
+    if args.add_user or args.remove_user:
+        if not args.tokens:
+            ap.error("--add-user and --remove-user need --tokens FILE")
+        found = load_users(args.tokens)
+        if args.remove_user:
+            keep = {h: u for h, u in found.items() if u.get("mind") != args.remove_user}
+            save_users(args.tokens, keep)
+            print(f"removed {len(found) - len(keep)} token(s) for {args.remove_user}; their store was not touched")
+            return 0
+        name = args.add_user
+        if not MIND_RE.match(name) or "/" in name:
+            ap.error(f"bad user name {name!r}: letters, digits, . _ - only, starting with a letter or digit")
+        tok = secrets.token_urlsafe(32)
+        found[token_hash(tok)] = {"mind": name, "made": now_iso()}
+        save_users(args.tokens, found)
+        print(f"user {name}'s token (shown once; only its hash is kept):\n{tok}")
+        return 0
 
     try:
         loopback = args.host == "localhost" or ipaddress.ip_address(args.host).is_loopback
     except ValueError:
         loopback = False
-    if not loopback and not (args.allow_remote and args.token):
-        ap.error(f"--host {args.host} is reachable from other machines: it needs --allow-remote and --token")
+    if not loopback and not (args.allow_remote and (args.token or args.tokens)):
+        ap.error(f"--host {args.host} is reachable from other machines: it needs --allow-remote and --token or --tokens")
+    if args.tokens and not os.path.exists(args.tokens):
+        ap.error(f"{args.tokens} does not exist yet: add a user first with --add-user NAME")
 
     log = lambda msg: print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)  # noqa: E731
     shared = os.path.abspath(os.path.expanduser(args.store)) if args.store else None
@@ -261,7 +451,7 @@ def main() -> int:
     else:
         os.makedirs(root, exist_ok=True)
 
-    handler = make_handler(stores, args.token, log)
+    handler = make_handler(stores, args.token, log, Users(args.tokens), Limits(args.rate_per_min, args.max_store_mb))
     servers = [ThreadingHTTPServer((args.host, args.port), handler)]
     servers[0].daemon_threads = True
     if args.socket:
@@ -281,9 +471,16 @@ def main() -> int:
         threading.Thread(target=s.serve_forever, daemon=True).start()
     log(f"ASMC server: {'shared store ' + shared if shared else 'one store per mind under ' + root}")
     log(f"listening on http://{args.host}:{args.port}" + (f" and unix:{args.socket}" if args.socket else "")
-        + (" (token required)" if args.token else ""))
+        + (" (token required)" if args.token or args.tokens else "")
+        + (f"; per-user tokens from {args.tokens}" if args.tokens else "")
+        + (f"; idle stores close after {args.idle_close:.0f}s" if args.idle_close else ""))
 
     done = threading.Event()
+    if args.idle_close:
+        def reaper():
+            while not done.wait(min(60.0, max(1.0, args.idle_close / 4))):
+                stores.close_idle(args.idle_close)
+        threading.Thread(target=reaper, daemon=True).start()
     signal.signal(signal.SIGINT, lambda *a: done.set())
     signal.signal(signal.SIGTERM, lambda *a: done.set())
     done.wait()

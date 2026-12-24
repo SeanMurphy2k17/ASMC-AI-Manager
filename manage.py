@@ -2613,8 +2613,9 @@ def memory_command(what: str, rest: list, store: str | None = None):
         return
     store = os.path.abspath(os.path.expanduser(store or os.environ["ASMC_STORE_DIR"]))
     print(f"store: {store}", file=sys.stderr)
-    if what in ("backfill", "import-claudeai", "import-sources"):
+    if what in ("backfill", "import-claudeai", "import-chatgpt", "import-sources"):
         script = os.path.join(BASE_DIR, "tools", {"backfill": "backfill.py", "import-claudeai": "import_claudeai.py",
+                                                  "import-chatgpt": "import_chatgpt.py",
                                                   "import-sources": "import_sources.py"}[what])
         sys.exit(subprocess.call([sys.executable, script, "--store", store] + list(rest)))
     if what == "exclude":
@@ -2694,9 +2695,9 @@ def main():
     sub.add_parser("list", help="List available variants")
     p_mem = sub.add_parser("memory", help="The memory store: status, export, load, viewer, sleep, backfill, import")
     p_mem.add_argument("what", choices=["status", "export", "viewer", "sleep", "backfill", "import-claudeai",
-                                        "import-sources", "exclude", "load"])
+                                        "import-chatgpt", "import-sources", "exclude", "load"])
     p_mem.add_argument("rest", nargs=argparse.REMAINDER,
-                       help="export: destination folder; load: an export folder (with --store NEW and optional --mind NAME); exclude: a project path; backfill / import-claudeai / import-sources: "
+                       help="export: destination folder; load: an export folder (with --store NEW and optional --mind NAME); exclude: a project path; backfill / import-claudeai / import-chatgpt / import-sources: "
                             "their own options (--help shows them)")
     p_mem.add_argument("--store", default=None, help="another store folder (default: ASMC_STORE_DIR / memory/)")
     # Internal only -- used by start(..., detach=True) to re-exec itself; not
