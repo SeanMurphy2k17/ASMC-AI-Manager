@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ASMC memory, in 3D</title>
+<style>
+  :root { --bg: #0d1016; --panel: #151a23; --line: #263041; --text: #d9dee7; --dim: #8a94a6; --accent: #e8a33d; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #app { display: grid; grid-template-columns: 1fr 440px; height: 100%; }
+  #stage { position: relative; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  #bar { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 8px 14px;
+    align-items: center; background: rgba(21,26,35,.88); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+  #bar label { color: var(--dim); display: inline-flex; gap: 6px; align-items: center; }
+  select, input[type=search] { background: #0f131a; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; }
+  input[type=search] { width: 200px; }
+  #timebox { position: absolute; left: 10px; right: 10px; bottom: 10px; background: rgba(21,26,35,.88);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; display: flex; gap: 12px; align-items: center; }
+  #timebox input { flex: 1; }
+  #legend { position: absolute; left: 10px; bottom: 58px; background: rgba(21,26,35,.88); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; max-height: 40%; overflow: auto; }
+  #legend div { display: flex; gap: 8px; align-items: center; white-space: nowrap; cursor: pointer; }
+  #legend div.off { opacity: .35; }
+  #legend i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  #tip { position: absolute; pointer-events: none; background: #000c; border: 1px solid var(--line); border-radius: 5px;
+    padding: 4px 7px; display: none; white-space: nowrap; }
+  #side { background: var(--panel); border-left: 1px solid var(--line); overflow: auto; padding: 14px 16px; }
+  #side h1 { font-size: 15px; margin: 0 0 4px; }
+  #side .dim { color: var(--dim); }
+  #side h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 16px 0 6px; }
+  .txt { white-space: pre-wrap; word-break: break-word; background: #0f131a; border: 1px solid var(--line);
+    border-radius: 6px; padding: 8px 10px; }
+  .links a { color: var(--accent); cursor: pointer; text-decoration: none; display: block; }
+  .links a:hover { text-decoration: underline; }
+  kbd { background: #0f131a; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <canvas id="c"></canvas>
+    <div id="bar">
+      <strong>ASMC memory</strong>
+      <span class="dim" id="count"></span>
+      <label>Place by <select id="axes">
+        <option value="pos">ASMC axes (x, y, z of the six)</option>
+        <option value="pca">main directions of all six (PCA)</option>
+      </select></label>
+      <label>Colour by <select id="colour">
+        <option value="layer">layer</option>
+        <option value="project">project</option>
+        <option value="source">source</option>
+        <option value="time">time</option>
+        <option value="degree">links</option>
+      </select></label>
+      <label>Links <select id="links">
+        <option value="sel">of the selected memory</option>
+        <option value="all">all</option>
+        <option value="none">none</option>
+      </select></label>
+      <input type="search" id="q" placeholder="search the words (loading...)" disabled>
+      <span class="dim" id="hits"></span>
+    </div>
+    <div id="legend"></div>
+    <div id="timebox"><span class="dim">up to</span><input type="range" id="t" min="0" max="0" value="0"><span id="tlabel"></span></div>
+    <div id="tip"></div>
+  </div>
+  <div id="side">
+    <h1>Pick a memory</h1>
+    <p class="dim">Drag to turn, <kbd>Shift</kbd>-drag or right-drag to move, wheel to zoom, <kbd>R</kbd> to reset.
+      Click a point to read it whole. The slider replays the store in the order things happened.</p>
+    <p class="dim" id="about"></p>
+  </div>
+</div>
+<script src="points.js"></script>
+<script>
+"use strict";
+const P = window.ASMC_POINTS;
+const N = P.nodes;
+let TEXTS = null;
+const $ = id => document.getElementById(id);
+const cv = $("c"), ctx = cv.getContext("2d");
+const PALETTE = ["#e8a33d", "#4ea1ff", "#5fd38d", "#d66bd6", "#f06b5b", "#45d0d0", "#c9c24a", "#9b8cff",
+                 "#ff8fb1", "#8fd16b", "#d9a07a", "#7fb3c9", "#b5b5b5", "#ffd27a", "#6bd6b0", "#c48bff"];
+const FIXED = { "window": "#4ea1ff", "long-term": "#e8a33d", "journal": "#5fd38d" };
+const base = p => p ? p.replace(/\/+$/, "").split("/").pop() || p : "(none)";
+const whenText = w => w ? w.replace("T", " ").replace(/(\.\d+)?(\+00:00|Z)$/, " UTC") : "(no time)";
+
+// ---- layout: centre each axis on its median and scale so most points fill the view; the few far ones
+// stay where they are, further out (nothing is moved or dropped)
+function norm(key) {
+  const out = new Float32Array(N.length * 3);
+  const q = (arr, f) => { const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(f * (s.length - 1)))] || 0; };
+  const mid = [0, 1, 2].map(k => q(N.map(n => n[key][k]), 0.5));
+  const spread = Math.max(1e-9, ...[0, 1, 2].map(k => q(N.map(n => Math.abs(n[key][k] - mid[k])), 0.95)));
+  N.forEach((n, i) => { for (let k = 0; k < 3; k++) out[i * 3 + k] = (n[key][k] - mid[k]) / spread; });
+  return out;
+}
+const PLACES = { pos: norm("pos"), pca: norm("pca") };
+let XYZ = PLACES.pos;
+
+// ---- colours
+const degree = N.map(n => n.links.length);
+const maxDeg = Math.max(1, ...degree);
+function groupOf(n, mode) {
+  if (mode === "layer") return n.kind === "journal" ? "journal" : n.layer;
+  if (mode === "project") return n.kind === "journal" ? "journal" : base(n.project);
+  if (mode === "source") return n.source;
+  return null;
+}
+let colours = [], groups = [], hidden = new Set();
+function recolour() {
+  const mode = $("colour").value;
+  hidden = new Set();
+  if (mode === "time" || mode === "degree") {
+    groups = [];
+    colours = N.map((n, i) => {
+      const f = mode === "time" ? i / Math.max(1, N.length - 1) : Math.sqrt(degree[i] / maxDeg);
+      return `hsl(${220 - 190 * f}, 80%, ${45 + 15 * f}%)`;
+    });
+    $("legend").innerHTML = mode === "time"
+      ? `<span class="dim">blue = oldest, orange = newest</span>`
+      : `<span class="dim">blue = few links, orange = most (${maxDeg})</span>`;
+    return;
+  }
+  const count = new Map();
+  N.forEach(n => { const g = groupOf(n, mode); count.set(g, (count.get(g) || 0) + 1); });
+  groups = [...count.keys()].sort((a, b) => count.get(b) - count.get(a));
+  const free = PALETTE.filter(c => !Object.values(FIXED).includes(c));
+  let k = 0;
+  const col = new Map(groups.map(g => [g, FIXED[g] || free[k++ % free.length]]));
+  colours = N.map(n => col.get(groupOf(n, mode)));
+  $("legend").innerHTML = groups.map(g =>
+    `<div data-g="${encodeURIComponent(g)}"><i style="background:${col.get(g)}"></i>${escapeHtml(g)} <span class="dim">${count.get(g)}</span></div>`).join("");
+  [...$("legend").children].forEach(d => d.onclick = () => {
+    const g = decodeURIComponent(d.dataset.g);
+    hidden.has(g) ? hidden.delete(g) : hidden.add(g); d.classList.toggle("off"); draw();
+  });
+}
+function escapeHtml(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+// ---- camera
+let yaw = 0.7, pitch = 0.35, dist = 3.2, pan = [0, 0];
+function reset() { yaw = 0.7; pitch = 0.35; dist = 3.2; pan = [0, 0]; draw(); }
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = W * DPR; cv.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0); draw();
+}
+const SX = new Float32Array(N.length), SY = new Float32Array(N.length), SZ = new Float32Array(N.length);
+function project() {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const f = Math.min(W, H) * 0.9;
+  for (let i = 0; i < N.length; i++) {
+    const x = XYZ[i * 3], y = XYZ[i * 3 + 1], z = XYZ[i * 3 + 2];
+    const x1 = cy * x + sy * z, z1 = -sy * x + cy * z;
+    const y2 = cp * y - sp * z1, z2 = sp * y + cp * z1;
+    const d = dist + z2;
+    SX[i] = W / 2 + pan[0] + (x1 / d) * f;
+    SY[i] = H / 2 + pan[1] - (y2 / d) * f;
+    SZ[i] = d;
+  }
+}
+
+// ---- what shows
+let upTo = N.length - 1, selected = -1, hover = -1, matches = null, dragging = false;
+function shown(i) {
+  if (i > upTo) return false;
+  const mode = $("colour").value;
+  if (hidden.size && hidden.has(groupOf(N[i], mode))) return false;
+  return true;
+}
+
+function draw() {
+  if (!W) return;
+  project();
+  ctx.clearRect(0, 0, W, H);
+  const linkMode = $("links").value;
+  ctx.lineWidth = 1;
+  if (linkMode === "all" && !dragging) {
+    ctx.strokeStyle = "rgba(200,210,230,0.06)";
+    ctx.beginPath();
+    for (let i = 0; i <= upTo; i++) {
+      if (!shown(i)) continue;
+      for (const j of N[i].links) if (j < i && shown(j)) { ctx.moveTo(SX[i], SY[i]); ctx.lineTo(SX[j], SY[j]); }
+    }
+    ctx.stroke();
+  }
+  const order = [];
+  for (let i = 0; i <= upTo; i++) if (shown(i)) order.push(i);
+  order.sort((a, b) => SZ[b] - SZ[a]);
+  const dimOthers = matches !== null;
+  for (const i of order) {
+    const r = Math.max(1.2, (2.2 + Math.sqrt(degree[i]) * 0.35) * (3.2 / SZ[i]));
+    ctx.globalAlpha = dimOthers && !matches.has(i) ? 0.12 : 0.9;
+    ctx.fillStyle = colours[i];
+    ctx.beginPath(); ctx.arc(SX[i], SY[i], r, 0, 6.2832); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (selected >= 0 && linkMode !== "none") {
+    ctx.strokeStyle = "rgba(255,255,255,0.7)";
+    ctx.beginPath();
+    for (const j of N[selected].links) if (j <= upTo) { ctx.moveTo(SX[selected], SY[selected]); ctx.lineTo(SX[j], SY[j]); }
+    ctx.stroke();
+  }
+  for (const [i, c] of [[selected, "#fff"], [hover, "#ffd27a"]]) {
+    if (i < 0 || i > upTo) continue;
+    ctx.strokeStyle = c; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(SX[i], SY[i], 7, 0, 6.2832); ctx.stroke();
+  }
+}
+
+function nearest(mx, my) {
+  let best = -1, bd = 100;
+  for (let i = 0; i <= upTo; i++) {
+    if (!shown(i)) continue;
+    const d = (SX[i] - mx) ** 2 + (SY[i] - my) ** 2;
+    if (d < bd) { bd = d; best = i; }
+  }
+  return best;
+}
+
+// ---- side panel: the memory whole
+function select(i) {
+  selected = i; draw();
+  const n = N[i], side = $("side");
+  const t = TEXTS ? TEXTS[i] : null;
+  const linkList = n.links.map(j =>
+    `<a data-j="${j}">${escapeHtml(whenText(N[j].when))} · ${escapeHtml(N[j].kind === "journal" ? "journal" : base(N[j].project))}</a>`).join("");
+  side.innerHTML = `
+    <h1>${n.kind === "journal" ? "Journal entry" : "Exchange"}</h1>
+    <div class="dim">${escapeHtml(whenText(n.when))}</div>
+    <div class="dim">${escapeHtml(n.layer)} memory · ${escapeHtml(n.source)} · ${n.links.length} links · ${escapeHtml(n.id)}</div>
+    ${n.project ? `<div class="dim">${escapeHtml(n.project)}</div>` : ""}
+    <h2>${n.kind === "journal" ? "Heading" : "Prompt"}</h2>
+    <div class="txt">${t ? escapeHtml(t[0]) : '<span class="dim">loading the words...</span>'}</div>
+    <h2>${n.kind === "journal" ? "Entry" : "Answer"}</h2>
+    <div class="txt">${t ? escapeHtml(t[1]) : '<span class="dim">loading the words...</span>'}</div>
+    <h2>Place in the six dimensions</h2>
+    <div class="dim">${n.pos.map(v => v.toFixed(3)).join(", ")}</div>
+    <h2>Linked memories</h2>
+    <div class="links">${linkList || '<span class="dim">none</span>'}</div>`;
+  side.scrollTop = 0;
+  side.querySelectorAll(".links a").forEach(a => a.onclick = () => select(+a.dataset.j));
+}
+
+// ---- input
+let last = null, moved = false;
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("mousedown", e => { last = [e.clientX, e.clientY, e.shiftKey || e.button === 2]; moved = false; });
+window.addEventListener("mouseup", e => {
+  if (last && !moved) { const r = cv.getBoundingClientRect(); const i = nearest(e.clientX - r.left, e.clientY - r.top); if (i >= 0) select(i); }
+  last = null; if (dragging) { dragging = false; cv.classList.remove("dragging"); draw(); }
+});
+window.addEventListener("mousemove", e => {
+  const r = cv.getBoundingClientRect();
+  if (last) {
+    const dx = e.clientX - last[0], dy = e.clientY - last[1];
+    if (Math.abs(dx) + Math.abs(dy) > 2) { moved = true; dragging = true; cv.classList.add("dragging"); }
+    if (last[2]) { pan[0] += dx; pan[1] += dy; }
+    else { yaw += dx * 0.008; pitch = Math.max(-1.5, Math.min(1.5, pitch + dy * 0.008)); }
+    last[0] = e.clientX; last[1] = e.clientY; draw(); return;
+  }
+  if (e.target !== cv) return;
+  const i = nearest(e.clientX - r.left, e.clientY - r.top);
+  const tip = $("tip");
+  if (i !== hover) { hover = i; draw(); }
+  if (i >= 0) {
+    const n = N[i];
+    tip.style.display = "block";
+    tip.style.left = (e.clientX - r.left + 14) + "px"; tip.style.top = (e.clientY - r.top + 10) + "px";
+    tip.textContent = `${whenText(n.when)} · ${n.kind === "journal" ? "journal" : base(n.project)} · ${n.links.length} links`;
+  } else tip.style.display = "none";
+});
+cv.addEventListener("mouseleave", () => { $("tip").style.display = "none"; hover = -1; draw(); });
+cv.addEventListener("wheel", e => { e.preventDefault(); dist = Math.max(1.05, Math.min(20, dist * Math.exp(e.deltaY * 0.001))); draw(); }, { passive: false });
+window.addEventListener("keydown", e => { if (e.key === "r" || e.key === "R") { if (document.activeElement !== $("q")) reset(); } });
+window.addEventListener("resize", resize);
+$("axes").onchange = () => { XYZ = PLACES[$("axes").value]; draw(); };
+$("colour").onchange = () => { recolour(); draw(); };
+$("links").onchange = draw;
+$("t").max = N.length - 1; $("t").value = N.length - 1;
+$("t").oninput = () => { upTo = +$("t").value; $("tlabel").textContent = whenText(N[upTo] && N[upTo].when); draw(); };
+$("tlabel").textContent = N.length ? whenText(N[N.length - 1].when) : "";
+$("count").textContent = `${P.counts.memories} memories (${P.counts.long_term} long-term, ${P.counts.window} in the window, ${P.counts.journal} journal) · ${P.counts.link_ends} link ends`;
+$("about").textContent = `Snapshot of ${P.store}, taken ${whenText(P.built)}. Each point is one memory, placed by the six coordinates ASMC gave its answer. The PCA view spreads the same points along their three main directions (${P.explained.map(v => Math.round(v * 100) + "%").join(", ")} of the spread).`;
+
+let qTimer = 0;
+$("q").oninput = () => {
+  clearTimeout(qTimer);
+  qTimer = setTimeout(() => {
+    const q = $("q").value.trim().toLowerCase();
+    if (!q || !TEXTS) { matches = null; $("hits").textContent = ""; draw(); return; }
+    matches = new Set();
+    TEXTS.forEach((t, i) => { if (t[0].toLowerCase().includes(q) || t[1].toLowerCase().includes(q)) matches.add(i); });
+    $("hits").textContent = `${matches.size} found`;
+    draw();
+  }, 200);
+};
+
+recolour();
+resize();
+// the words come after the map, so the points show at once
+const s = document.createElement("script");
+s.src = "texts.js";
+s.onload = () => {
+  TEXTS = window.ASMC_TEXTS;
+  $("q").disabled = false; $("q").placeholder = "search the words";
+  if (selected >= 0) select(selected);
+};
+document.body.appendChild(s);
+</script>
+</body>
+</html>

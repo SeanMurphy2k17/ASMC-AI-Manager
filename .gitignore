@@ -27,4 +27,6 @@ local_settings.json
 # Runtime files of a manage.py-launched engine, and dated backups
 *.pid
 basalt.log
+inkling.log
+qwen4.log
 *.before-*

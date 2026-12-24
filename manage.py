@@ -22,6 +22,7 @@ Foreground by default (Ctrl+C stops everything cleanly); --detach backgrounds it
 """
 import argparse
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 import urllib.request
 from datetime import datetime, timezone
 
@@ -55,6 +57,12 @@ if os.path.isdir(_VENV_DIR) and os.path.realpath(sys.prefix) != os.path.realpath
 # python (before re-exec), httpx/remote_apis's own import of it may not be
 # installed at all, and we want the re-exec to happen first.
 import remote_apis  # noqa: E402
+import inline_tools  # noqa: E402
+
+# Memory tools inside the thinking (inline_tools.py, 2026-12-06): on a backend marked "inline_tools", recall,
+# journal_write and set_mood are JSON lines the model writes while it thinks, answered in place, instead of whole
+# tool turns. INLINE_TOOLS=1 (environment or local_settings.json) switches it on.
+INLINE_TOOLS = os.environ.get("INLINE_TOOLS", "0") == "1"
 
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 STATE_FILE = os.path.join(LOG_DIR, "current.json")
@@ -208,6 +216,24 @@ VARIANTS = {
 BASALT_BIN = os.environ.get("BASALT_BIN") or os.path.expanduser("~/basalt/bin/basalt")
 BASALT_PACK = os.environ.get("BASALT_PACK") or os.path.join(MODELS_DIR, "Qwen3.8-FN-UD-IQ3_XXS.basalt")
 BASALT_VENV = os.environ.get("BASALT_VENV") or os.path.expanduser("~/venvs/basalt")
+# Inkling 2 Mini on Basalt's inkling2 engine (upstream from 2026-11-20). Its own build, so the
+# Flash-Next "basalt" entry keeps the build it was measured on: INKLING_BASALT_BIN is a Basalt
+# built with -DBASALT_MODELS including inkling2; INKLING_PACK the pack convert.py writes from
+# the official checkpoint (tools/convert/convert.py --checkpoint DIR).
+INKLING_BASALT_BIN = os.environ.get("INKLING_BASALT_BIN") or os.path.expanduser("~/basalt-next/bin/basalt")
+INKLING_PACK = os.environ.get("INKLING_PACK") or os.path.join(MODELS_DIR, "Inkling-2-Mini-NVFP4-MX8.basalt")
+# Qwen4-35B-A3B (Qwen, Apache-2.0, released 2026-12-03) on Basalt's qwen4exp engine. Its own
+# build (upstream main of 2026-12-03, the first with the model's widths), so the Flash-Next and
+# Inkling entries keep the builds they were measured on. QWEN4_PACK is the pack convert.py
+# writes from Unsloth's UD-IQ4_XS GGUF (~/models/qwen4-35b/convert_no_nextn.py: the GGUF carries the
+# drafter as a 41st layer, which Basalt's GGUF path does not take yet, so it runs without drafting).
+# UD-Q4_K_XL does not run: its Q5_K expert down projections have no Basalt GPU kernel.
+# 2026-12-06: moved to Basalt's own published pack (jesdga/Qwen4-35B-A3B-Basalt, NVFP4 experts, int8
+# dense, MTP + DFlash 2 drafters, shipped expert profile) on a build of upstream main 29b8870c7 in
+# ~/basalt-qwen4-nvfp4. The old build and IQ4_XS pack are kept: QWEN4_BASALT_BIN=~/basalt-qwen4/bin/basalt
+# QWEN4_PACK=~/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ4_XS.basalt runs them again.
+QWEN4_BASALT_BIN = os.environ.get("QWEN4_BASALT_BIN") or os.path.expanduser("~/basalt-qwen4-nvfp4/bin/basalt")
+QWEN4_PACK = os.environ.get("QWEN4_PACK") or os.path.expanduser("~/models/qwen4-35b/nvfp4/Qwen4-35B-A3B-NVFP4.basalt")
 
 EXTERNAL_VARIANTS = {
     "flash": {
@@ -277,6 +303,68 @@ EXTERNAL_VARIANTS = {
         "launch_path_prepend": os.path.join(BASALT_VENV, "bin"),
         "pidfile": os.path.join(os.path.dirname(os.path.abspath(__file__)), "basalt.pid"),
         "log": os.path.join(os.path.dirname(os.path.abspath(__file__)), "basalt.log"),
+    },
+    # Inkling 2 Mini (Thinking Machines, Apache-2.0) on Basalt: the release's NVFP4/MXFP8
+    # experts bit for bit, DSpark drafting (the target checks every draft, so the output is
+    # plain decoding's). Port 8082, beside "basalt" on 8081 and Strata on 8080. FP8 KV
+    # (16 KiB a position); experts the context crowds off the card run on the CPU and come
+    # back as room allows. Temperature 1.0 is the release's generation_config.
+    "inkling": {
+        "label": "Inkling 2 Mini (NVFP4-MX8, DSpark drafting) (basalt)",
+        "engine": "basalt",
+        "served_model": "inkling",
+        "base_url": "http://127.0.0.1:8082",
+        "context": 131072,
+        "launch_cmd": [
+            INKLING_BASALT_BIN, "serve",
+            "--model", INKLING_PACK,
+            "--alias", "inkling",
+            "--max-context", str(TOTAL_CONTEXT), "--kv", "fp8",
+            "--vision", "dynamic",
+            "--host", "127.0.0.1", "--port", "8082",
+            "--fit-max-tokens",
+            "--temperature", "1.0",
+        ],
+        "launch_cwd": os.path.dirname(os.path.dirname(INKLING_BASALT_BIN)),
+        "launch_path_prepend": os.path.join(BASALT_VENV, "bin"),
+        "pidfile": os.path.join(os.path.dirname(os.path.abspath(__file__)), "inkling.pid"),
+        "log": os.path.join(os.path.dirname(os.path.abspath(__file__)), "inkling.log"),
+    },
+    # Qwen4-35B-A3B on Basalt: 35B total / 3B active (256 experts, top 8 + shared), Gated
+    # DeltaNet and Qwen Sparse Attention layers, the n-gram table in RAM. Port 8083, beside
+    # basalt 8081 and inkling 8082. Basalt marks this shape "not validated on real weights"
+    # (docs/models/qwen4-moe.md): check its answers before trusting its speed. Sampling is the
+    # model card's thinking mode (temperature 1.0, top-p 0.95). Needs the placeholder expert
+    # profile ~/basalt-qwen4/data/profiles/qwen4exp-40x256.prof (none ships yet). Measured on
+    # this laptop 2026-12-04, temp 0, no drafting, every expert in VRAM: prose 110 t/s, code
+    # 106, JSON 104; prompt read 3,950 t/s at 4K and 4,440 t/s at 16K.
+    # 2026-12-06, the NVFP4 pack, DFlash 2 drafting (the default on one card), n-gram table read from
+    # the SSD: prose 148 t/s, code 251, JSON 222; prompt read 7,700 t/s at 4K and 8,520 at 16K.
+    # --ple-io ram was slower here (6,950 at 16K) and takes 11 GiB of RAM; --drafter mtp runs out of
+    # VRAM capturing its verify windows at 131072.
+    "qwen4": {
+        "label": "Qwen4-35B-A3B (NVFP4, DFlash 2) (basalt)",
+        "engine": "basalt",
+        "served_model": "qwen4",
+        "base_url": "http://127.0.0.1:8083",
+        # raw /v1/completions + session cache + Qwen4's encoder: memory tools can run inside the thinking
+        # (inline_tools.py), switched on with INLINE_TOOLS=1.
+        "inline_tools": True,
+        "context": 131072,
+        "launch_cmd": [
+            QWEN4_BASALT_BIN, "serve",
+            "--model", QWEN4_PACK,
+            "--alias", "qwen4",
+            "--max-context", str(TOTAL_CONTEXT), "--kv", "int8",
+            "--vision", "dynamic",
+            "--host", "127.0.0.1", "--port", "8083",
+            "--fit-max-tokens",
+            "--temperature", "1.0", "--top-p", "0.95",
+        ],
+        "launch_cwd": os.path.dirname(os.path.dirname(QWEN4_BASALT_BIN)),
+        "launch_path_prepend": os.path.join(BASALT_VENV, "bin"),
+        "pidfile": os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen4.pid"),
+        "log": os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen4.log"),
     },
 }
 
@@ -671,6 +759,9 @@ sys.path.insert(0, ASMC_PATH)
 # -- a --no-memory run never loads faiss/lmdb at all.
 
 memory = None  # set inside _run_server (when enabled), before uvicorn starts accepting connections
+# This request's memory context: {"project", "in_context", "prompt_chars"} (set in chat_completions; to_thread and
+# create_task copy it, so storing and tools see the request they belong to).
+_mem_req = contextvars.ContextVar("mem_req", default=None)
 
 
 # What the agent harness sends as a "user" message is often not the person at
@@ -708,50 +799,59 @@ def is_harness_text(text: str) -> bool:
 _INLINE_THINK = re.compile(r"<think>(.*?)</think>", re.S)
 
 
-def _clip_middle(text: str, limit: int) -> str:
-    text = (text or "").strip()
-    if len(text) <= limit:
-        return text
-    head = int(limit * 0.6)
-    return text[:head].rstrip() + "\n[...]\n" + text[-(limit - head):].lstrip()
-
-
-def with_reasoning(reply: str, reasoning: str) -> str:
-    """The thinking model puts its preferences and its reasons in the thinking
-    and often only a few words in the answer, so the answer alone is the
-    wrong half to remember. Keep a bounded slice of the thinking under the
-    answer; the library indexes the words of both. Backends that inline the
-    thinking as <think> tags are handled here too."""
-    reply = reply or ""
+def remember(situation: str, response: str, reasoning: str = ""):
+    """Store an exchange in ASMC, whole -- a no-op when this session runs --no-memory, and for harness text that
+    is not conversation. The thinking model decides in its thinking and often says only what it did in the
+    answer, so the thinking is kept beside the answer, whole (it used to keep 2,000 characters, middle cut out):
+    the why is what a later reader most needs. Backends that inline the thinking as <think> tags are handled."""
+    if memory is None:
+        return
+    reply = response or ""
     inline = _INLINE_THINK.findall(reply)
     if inline:
         reasoning = (reasoning or "") + "\n".join(inline)
         reply = _INLINE_THINK.sub("", reply).strip()
-    if not MEMORY_STORE_REASONING or MEMORY_REASONING_CHARS <= 0 or not (reasoning or "").strip():
-        return reply
-    return f"{reply}\n\n[thinking]\n{_clip_middle(reasoning, MEMORY_REASONING_CHARS)}".strip()
-
-
-def remember(situation: str, response: str, reasoning: str = ""):
-    """Store an exchange in ASMC -- a no-op when this session runs --no-memory,
-    and a no-op for harness text that is not conversation. The model's
-    thinking, when the backend reports it, is kept with the answer."""
-    if memory is None:
-        return
-    response = with_reasoning(response, reasoning)
     if MEMORY_SKIP_HARNESS_TEXT and is_harness_text(situation):
         log.info("not stored: harness text, not conversation (%.60s)", situation.strip())
         return
-    memory.add_experience(situation=clean_prompt(situation), response=response)
-    log.info("stored experience (%d chars reply)", len(response))
+    req = _mem_req.get() or {}
+    meta = {"source": "manage.py", "model": backend_state.key or ""}
+    if req.get("project"):
+        meta["project"] = req["project"]
+    if req.get("mind"):
+        meta["mind"] = req["mind"]
+    out = memory.remember(clean_prompt(situation), reply, meta,
+                          reasoning=(reasoning or "") if MEMORY_STORE_REASONING else "")
+    log.info("stored experience %s (%d chars reply, %d chars thinking)", out, len(reply), len(reasoning or ""))
+    if SLEEP_EVERY_TOKENS:
+        # Sleep by use: the tokens this turn went through (what the model read and wrote), estimated from
+        # characters; the backends do not all report usage. An estimate is enough to pace a sleep.
+        tokens = int((req.get("prompt_chars", 0) + len(reply) + len(reasoning or "")) / SLEEP_CHARS_PER_TOKEN)
+        d = memory.add_usage(tokens, SLEEP_EVERY_TOKENS)
+        if d.get("started"):
+            log.info("memory sleep started (every %d tokens)", SLEEP_EVERY_TOKENS)
 
 MEMORY_LAYER1_COUNT = 5   # ASMC's own short-term/recent semantic matches
 MEMORY_LAYER2_COUNT = 6   # long-term semantic matches to pull in
 MEMORY_ASSOCIATIVE_COUNT = 2   # memories linked to the hits, not matched to the query: the wandering
 MEMORY_SKIP_HARNESS_TEXT = True   # do not store compaction/notification text as experiences
-MEMORY_STORE_REASONING = True     # keep the model's thinking with each stored answer (0 chars disables)
-MEMORY_REASONING_CHARS = 2000     # how much of the thinking to keep: head and tail, middle elided
+MEMORY_STORE_REASONING = True     # keep the model's thinking, whole, with each stored answer
 MEMORY_RECENT_COUNT = 8   # raw chronological turns for conversational continuity
+MEMORY_PROJECT_RECENT = 3   # newest exchanges of the request's project (X-ASMC-Project) carried beside them
+DEFAULT_PROJECT = os.environ.get("ASMC_PROJECT", "")   # the project a request belongs to when it names none
+# The mind a request speaks as when it names none (X-ASMC-Mind / "asmc_mind"). Several minds can share one store:
+# each one's words are tagged with its name, read back as "You" by itself and under its name by the others, and
+# each has its own mood. Unset = one unnamed mind, as before.
+DEFAULT_MIND = os.environ.get("ASMC_MIND", "")
+# Reading windows (ASMC's pager): nothing in the block is dropped to fit. A block bigger than part 1's window comes
+# in parts; part 1 rides with the prompt and the model reads the rest with recall_part. Part 1 is sized to the
+# active model's window (below), at most MEMORY_BLOCK_CHARS; every part read through a tool at most MEMORY_PART_CHARS.
+MEMORY_BLOCK_CHARS = int(os.environ.get("ASMC_BLOCK_CHARS", "90000"))
+MEMORY_PART_CHARS = int(os.environ.get("ASMC_RECALL_CHARS", "45000"))
+# Sleep by use: once this many tokens have gone through the model since the last sleep, SleepWeaver re-weaves the
+# store's links (it only adds links). 0 turns it off.
+SLEEP_EVERY_TOKENS = int(os.environ.get("ASMC_SLEEP_EVERY", "5000000"))
+SLEEP_CHARS_PER_TOKEN = 3.5
 
 # These counts were sized for the local variants' 131072-token window. A
 # fixed count doesn't bound actual size, though -- individual ASMC entries
@@ -793,92 +893,42 @@ def latest_user_message(messages: list[dict]) -> str:
     return ""
 
 
-def _interleave(*layers):
-    """Alternate entries from each layer (long-term first) so that trimming from
-    the end, or clipping to k, takes from both. Concatenating the window first
-    meant every long-term hit was the first to be dropped once over budget."""
-    out = []
-    for i in range(max((len(layer) for layer in layers), default=0)):
-        for layer in layers:
-            if i < len(layer):
-                out.append(layer[i])
-    return out
+def memory_windows() -> tuple[int, int]:
+    """(part 1 of a block, every later part) in characters, for whatever model is active. Part 1 takes at most
+    half of what the window can spare, so the conversation keeps the rest. The remote path offers no tools, so
+    recall_part cannot be called there: the whole block goes in part 1."""
+    budget = memory_char_budget()
+    if backend_state.is_remote:
+        return budget, min(MEMORY_PART_CHARS, budget)
+    first = min(MEMORY_BLOCK_CHARS, max(4000, budget // 2))
+    return first, min(MEMORY_PART_CHARS, first)
 
 
-def _format_entries(entries: list[dict], seen: set[str]) -> list[str]:
-    lines = []
-    for entry in entries:
-        situation = entry.get("inputText", "").strip()
-        response = entry.get("responseText", "").strip()
-        if not situation or situation in seen:
-            continue
-        seen.add(situation)
-        lines.append(f"- User previously asked: {situation}\n  You replied: {response}")
-    return lines
+def _message_text(msg: dict) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return ""
 
 
 def build_full_context(query: str) -> str | None:
-    """Two complementary memory sources: recent turn-based continuity (same
-    as a normal rolling context window, but survives this script restarting)
-    plus ASMC semantic recall (topically relevant exchanges from anywhere in
-    long-term memory, however long ago) -- both trimmed to fit whatever
-    context window is actually active (see memory_char_budget()), since a
-    fixed entry count doesn't bound actual text size and the wrong model
-    can otherwise get handed a prompt its own window can't hold at all."""
-    seen: set[str] = set()
-    blocks = []
-    budget = memory_char_budget()
-
-    mood = read_mood()
-    if mood:
-        blocks.append(
-            f"Your current mood (a default, not a verdict -- call set_mood to "
-            f"override if it doesn't match how you actually feel right now): {mood}"
-        )
-
-    recent = memory.get_recent(MEMORY_RECENT_COUNT)
-    recent_lines = _format_entries(recent, seen)
-    recent_text = "Recent conversation (most recent last):\n" + "\n".join(recent_lines) if recent_lines else ""
-    # recent_lines is oldest-first ("most recent last") -- drop from the
-    # front so what survives a trim is the newest turns, not the oldest.
-    while recent_lines and len(recent_text) > budget:
-        recent_lines = recent_lines[1:]
-        recent_text = "Recent conversation (most recent last):\n" + "\n".join(recent_lines) if recent_lines else ""
-    if recent_text:
-        blocks.append(recent_text)
-
-    remaining = budget - len(recent_text)
-    if query.strip() and remaining > 500:  # not worth a search if there's barely room left anyway
-        ctx = memory.get_context(query, layer1_count=MEMORY_LAYER1_COUNT, layer2_count=MEMORY_LAYER2_COUNT)
-        semantic_lines = _format_entries(_interleave(ctx["layer2"], ctx["layer1"]), seen)
-        semantic_text = (
-            "Relevant context recalled from long-term memory (may or may not be "
-            "related to the current message -- use only what's actually relevant):\n"
-            + "\n".join(semantic_lines)
-        ) if semantic_lines else ""
-        # layer1/layer2 come back best-match-first -- drop from the end so
-        # what survives a trim is the most relevant, not the least.
-        while semantic_lines and len(semantic_text) > remaining:
-            semantic_lines = semantic_lines[:-1]
-            semantic_text = (
-                "Relevant context recalled from long-term memory (may or may not be "
-                "related to the current message -- use only what's actually relevant):\n"
-                + "\n".join(semantic_lines)
-            ) if semantic_lines else ""
-        if semantic_text:
-            blocks.append(semantic_text)
-        # The wandering: memories the stitcher linked to the hits, offered by
-        # association rather than relevance. Unrelated memories are texture too.
-        remaining -= len(semantic_text)
-        assoc_lines = _format_entries(ctx.get("layer2_chain", [])[:MEMORY_ASSOCIATIVE_COUNT], seen)
-        assoc_text = ("Associated by linkage, not by relevance (the memory wandering):\n"
-                      + "\n".join(assoc_lines)) if assoc_lines else ""
-        if assoc_text and len(assoc_text) <= remaining:
-            blocks.append(assoc_text)
-
-    if not blocks:
-        return None
-    return "\n\n".join(blocks)
+    """The memory block for this prompt (asmc_service.MemoryService.context): the mood, recent exchanges that are
+    not already in this conversation, the newest of the request's project, matches by meaning and by exact
+    words, and a few linked memories. Every entry whole; a block bigger than the window comes in parts."""
+    req = _mem_req.get() or {}
+    memory.set_windows(*memory_windows())
+    out = memory.context(query, project=req.get("project", ""), recent_n=MEMORY_RECENT_COUNT,
+                         l1=MEMORY_LAYER1_COUNT, l2=MEMORY_LAYER2_COUNT, project_recent=MEMORY_PROJECT_RECENT,
+                         associative=MEMORY_ASSOCIATIVE_COUNT, in_context=req.get("in_context"),
+                         mind=req.get("mind") or None)
+    if out.get("excluded"):
+        log.info("no memory: project %s is excluded", req.get("project"))
+    elif (out.get("parts") or 1) > 1:
+        log.info("memory block %d chars in %d parts (part 1 up to %d)", out["chars"], out["parts"],
+                 memory.block_first)
+    return out.get("text")
 
 
 def inject_memory(messages: list[dict], memory_block: str | None) -> list[dict]:
@@ -972,8 +1022,6 @@ def detect_repetition(text: str) -> str | None:
 # the local/external path only (see chat_completions) -- remote_apis.py
 # doesn't translate tool-calling at all yet, so these aren't offered there.
 
-JOURNAL_MIRROR_PATH = os.path.join(os.environ["ASMC_STORE_DIR"], "journal.md")   # beside the store
-MOOD_PATH = os.path.join(os.environ["ASMC_STORE_DIR"], "mood.json")
 MEMORY_TOOL_MAX_ROUNDS = 4  # cap internal tool round-trips per client request
 
 MEMORY_TOOLS = [
@@ -1021,7 +1069,7 @@ MEMORY_TOOLS = [
                     },
                     "k": {
                         "type": "integer",
-                        "description": "How many results to return (default 6).",
+                        "description": "How many results to return (default 8).",
                     },
                     "source": {
                         "type": "string",
@@ -1030,6 +1078,14 @@ MEMORY_TOOLS = [
                             '"journal" restricts results to journal entries '
                             'only; "any" (default) searches everything.'
                         ),
+                    },
+                    "mind": {
+                        "type": "string",
+                        "description": "Only entries written by this mind (a store can hold several minds' words).",
+                    },
+                    "project": {
+                        "type": "string",
+                        "description": "Only entries from this project (a path, or the start of one).",
                     },
                 },
                 "required": ["query"],
@@ -1057,34 +1113,108 @@ MEMORY_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_part",
+            "description": (
+                "Read one part of a memory result that came in parts: a recall result or a memory block "
+                "bigger than one reading holds. Part 1 arrives by itself, with notes giving the result's id, "
+                "how many parts there are and which memories each holds; joined, the parts are the whole "
+                "result, nothing shortened. Any part can be read, in any order, more than once."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The result's id, as its notes give it."},
+                    "part": {"type": "integer", "description": "Which part, from 1."},
+                },
+                "required": ["id", "part"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_status",
+            "description": "Where the memory store is, how much it holds, the declared mood and the sleep state.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
-MEMORY_TOOL_NAMES = {t["function"]["name"] for t in MEMORY_TOOLS}
+MEMORY_TOOL_NAMES = {t["function"]["name"] for t in MEMORY_TOOLS} | {"inline_mode"}
+
+# --- inline mode as the model's own switch (2026-12-06) ---------------------------------------------------------
+# The model turns inline mode on and off itself with the inline_mode tool (a JSON line in the thinking when it is
+# on). The choice is kept per conversation and applies from the next reply. The description states mechanics and
+# measured facts only; INLINE_SWITCH_WORDING (or "inline_switch_wording" in a request, for side-by-side tests)
+# picks which facts come after the mechanics.
+INLINE_SWITCH_WORDINGS = {
+    "plain": "",
+    "measured": (" Measured on this machine: inline, a call is answered in about 0.3 s; a 240-second mining run "
+                 "whose results were a few words each delivered 61% more ore inline. On a task writing three files "
+                 "from many memory searches, turns scored 21.4 of 22 in 12 s and inline 17 of 22 in 32 s; inline "
+                 "thinking past about 30K characters drifted into strings of loose words."),
+    "shape": (" Inline fits many short steps whose results are a few words each, each step depending on the "
+              "last. Turns fit long writing and long results."),
+    "analogy": (" Inline is like working with your eyes open: look, act, look again, all in one thought. Turns are "
+                "like working from notes: each result is laid down before the next step."),
+    "human": "",            # its own texts below, and the inline note and examples in inline_tools' human style
+}
+INLINE_SWITCH_WORDING = os.environ.get("INLINE_SWITCH_WORDING", "measured")
+_inline_mode: dict[str, bool] = {}          # conversation key -> on/off, as the model last set it
+_current_conv = contextvars.ContextVar("current_conv", default=None)
+_current_switch = contextvars.ContextVar("current_switch", default=None)   # (wording, has_executor)
+
+
+def inline_supported() -> bool:
+    return bool(backend_state.memory_enabled and backend_state.is_external
+                and EXTERNAL_VARIANTS.get(backend_state.key, {}).get("inline_tools"))
+
+
+def _switch_scope(has_executor: bool) -> str:
+    return ("your tools are" if has_executor else
+            "your memory tools (recall, journal_write, set_mood) are; other tools still end the reply, and")
+
+
+def inline_switch_tool(on: bool, wording: str, has_executor: bool) -> dict:
+    extra = INLINE_SWITCH_WORDINGS.get(wording, INLINE_SWITCH_WORDINGS["measured"])
+    if wording == "human":
+        what = "your tools run" if has_executor else "your memory tools (recall, journal_write, set_mood) run"
+        desc = (f"Flips inline mode. On: from your next reply {what} right inside your thinking, each answered in a "
+                "fraction of a second, no stopping. Off: the usual way, each call ends your reply and the result "
+                f"comes back as its own message. Right now it's {'on' if on else 'off'}. Inline's great for lots of "
+                "quick little steps; turns are nicer for long writing or big results.")
+        return {"type": "function", "function": {"name": "inline_mode", "description": desc, "parameters": {
+            "type": "object", "properties": {"on": {"type": "boolean", "description": "true for on, false for off."}},
+            "required": ["on"]}}}
+    desc = (f"Switches inline mode. on: from your next reply {_switch_scope(has_executor)} called as JSON lines "
+            "inside your thinking and each is answered there, without the reply ending. off: each tool call ends "
+            f"the reply and its result comes back as its own turn. Inline mode is currently {'on' if on else 'off'}."
+            + extra)
+    return {"type": "function", "function": {"name": "inline_mode", "description": desc, "parameters": {
+        "type": "object", "properties": {"on": {"type": "boolean", "description": "true for on, false for off."}},
+        "required": ["on"]}}}
+
+
+def inline_switch_note(wording: str) -> str:
+    if wording == "human":
+        return ("\nInline's on right now. If you'd rather work in normal turns (each call ends your reply and the "
+                'result comes back as its own message), drop {"inline_mode": false} and it switches from your next '
+                "reply. Inline's quick for lots of little steps; turns are nicer for long writing.")
+    extra = INLINE_SWITCH_WORDINGS.get(wording, INLINE_SWITCH_WORDINGS["measured"])
+    return ('\nInline mode is on for this conversation. {"inline_mode": false} on a line of its own switches it off '
+            "from your next reply: each tool call then ends the reply and its result comes back as its own turn."
+            + extra)
 
 
 def read_mood() -> str | None:
-    try:
-        with open(MOOD_PATH) as f:
-            return json.load(f).get("mood")
-    except (OSError, ValueError):
-        return None
+    return memory.read_mood((_mem_req.get() or {}).get("mind") or None)[0] if memory is not None else None
 
 
-def write_mood(mood: str):
-    os.makedirs(os.path.dirname(MOOD_PATH), exist_ok=True)
-    with open(MOOD_PATH, "w") as f:
-        json.dump({"mood": mood, "updated": datetime.now(timezone.utc).isoformat()}, f)
-
-
-def _append_journal_mirror(entry: str):
-    """Human-readable mirror alongside the real (ASMC-stored) entry -- not
-    the source of truth, just something a person can open and read."""
-    os.makedirs(os.path.dirname(JOURNAL_MIRROR_PATH), exist_ok=True)
-    ts = datetime.now(timezone.utc).isoformat()
-    try:
-        with open(JOURNAL_MIRROR_PATH, "a") as f:
-            f.write(f"\n## {ts}\n\n{entry}\n")
-    except OSError as e:
-        log.warning("journal mirror write failed: %s", e)
+def write_mood(mood: str, mind: str | None = None):
+    if memory is not None:
+        memory.write_mood(mood, mind)
 
 
 def _with_memory_tools(body: dict) -> dict:
@@ -1094,6 +1224,10 @@ def _with_memory_tools(body: dict) -> dict:
     for t in MEMORY_TOOLS:
         if t["function"]["name"] not in existing_names:
             tools.append(t)
+    sw = _current_switch.get()
+    if sw is not None and inline_supported() and "inline_mode" not in existing_names:
+        conv = _current_conv.get()
+        tools.append(inline_switch_tool(_inline_mode.get(conv, INLINE_TOOLS), sw[0], sw[1]))
     body["tools"] = tools
     return body
 
@@ -1103,51 +1237,51 @@ async def execute_memory_tool(name: str, arguments: dict) -> str:
     tool's result message. Only ever called for names in MEMORY_TOOL_NAMES."""
     if memory is None:
         return "Memory is disabled for this session (--no-memory)."
+    req = _mem_req.get() or {}
     if name == "journal_write":
         entry = (arguments.get("entry") or "").strip()
         if not entry:
             return "Error: empty entry, nothing written."
-        await asyncio.to_thread(
-            memory.add_experience,
-            situation="Journal entry (self-written)",
-            response=entry,
-            metadata={"entry_type": "journal"},
-        )
-        await asyncio.to_thread(_append_journal_mirror, entry)
+        meta = {"source": "manage.py", "model": backend_state.key or ""}
+        if req.get("project"):
+            meta["project"] = req["project"]
+        if req.get("mind"):
+            meta["mind"] = req["mind"]
+        out = await asyncio.to_thread(memory.journal, entry, meta)
+        if not out.get("ok"):
+            return f"Not saved: {out.get('reason')}."
         return "Journal entry saved -- it's now part of your searchable memory."
 
+    if name == "inline_mode":
+        if not inline_supported():
+            return "Inline mode is not available on this backend; tool calls end the reply."
+        on = arguments.get("on")
+        on = on if isinstance(on, bool) else str(on).strip().lower() not in ("false", "off", "no", "0", "")
+        conv = _current_conv.get()
+        was = _inline_mode.get(conv, INLINE_TOOLS)
+        _inline_mode[conv] = on
+        log.info("inline mode %s -> %s (conversation %s)", "on" if was else "off", "on" if on else "off", conv)
+        return (f"Inline mode is now {'on' if on else 'off'}"
+                + (" (it already was)" if was == on else "") + "; it applies from your next reply.")
+
     if name == "recall":
-        query = (arguments.get("query") or "").strip()
-        if not query:
-            return "Error: empty query."
-        try:
-            k = max(1, min(int(arguments.get("k") or 6), 20))
-        except (TypeError, ValueError):
-            k = 6
-        source = arguments.get("source") or "any"
-        ctx = await asyncio.to_thread(memory.get_context, query, layer1_count=k, layer2_count=k)
-        entries = _interleave(ctx["layer2"], ctx["layer1"])
-        if source == "journal":
-            entries = [e for e in entries if e.get("metaDataTag", {}).get("entry_type") == "journal"]
-        seen = set()
-        lines = []
-        for e in entries:
-            situation = (e.get("inputText") or "").strip()
-            if not situation or situation in seen:
-                continue
-            seen.add(situation)
-            response = (e.get("responseText") or "").strip()
-            when = e.get("timeDate", "")
-            lines.append(f"- [{when}] {situation}\n  {response}")
-            if len(lines) >= k:
-                break
-        return "\n".join(lines) if lines else "No relevant memories found."
+        memory.set_windows(*memory_windows())
+        out = await asyncio.to_thread(memory.recall, arguments.get("query") or "", arguments.get("k") or 8,
+                                      arguments.get("source") or "any", (arguments.get("mind") or "").strip() or None,
+                                      (arguments.get("project") or "").strip() or None, req.get("mind") or None)
+        return out["text"]
+
+    if name == "recall_part":
+        return await asyncio.to_thread(memory.part, arguments.get("id"), arguments.get("part") or 2)
+
+    if name == "memory_status":
+        return await asyncio.to_thread(memory.status_text, req.get("mind") or None)
 
     if name == "set_mood":
         mood = (arguments.get("mood") or "").strip()
         if not mood:
             return "Error: empty mood, nothing set."
-        await asyncio.to_thread(write_mood, mood)
+        await asyncio.to_thread(write_mood, mood, req.get("mind") or None)
         return f"Mood set to: {mood}"
 
     return f"Unknown tool '{name}'."
@@ -1336,7 +1470,7 @@ async def health():
 async def memory_stats():
     if not memory:
         return {"error": "memory not initialized"}
-    return await asyncio.to_thread(memory.get_statistics)
+    return await asyncio.to_thread(memory.status)
 
 
 @app.get("/v1/models")
@@ -1367,6 +1501,23 @@ async def chat_completions(request: Request):
 
     messages = body.get("messages", [])
     user_query = latest_user_message(messages)
+    # Which project this request belongs to (a header, or "asmc_project" in the body), what the conversation
+    # already holds (those exchanges are not shown again), and how much the model reads (to pace sleep by use).
+    _project = body.pop("asmc_project", None) or request.headers.get("x-asmc-project") or DEFAULT_PROJECT
+    _mind = body.pop("asmc_mind", None) or request.headers.get("x-asmc-mind") or DEFAULT_MIND
+    _mem_req.set({
+        "project": str(_project or "").strip(),
+        "mind": str(_mind or "").strip(),
+        "in_context": {clean_prompt(_message_text(m)) for m in messages if m.get("role") == "user"},
+        "prompt_chars": sum(len(_message_text(m)) for m in messages),
+    })
+    # the conversation's own inline choice, keyed on its opening, before anything is injected into it
+    conv = inline_tools.session_key(messages)
+    _current_conv.set(conv)
+    inline_executor = body.pop("inline_executor", None)
+    offer_switch = body.pop("inline_switch", True)
+    switch_wording = body.pop("inline_switch_wording", None) or INLINE_SWITCH_WORDING
+    _current_switch.set((switch_wording, bool(inline_executor)) if offer_switch else None)
 
     # An explicit client-chosen "model" (e.g. a client's own model dropdown,
     # populated from /v1/models, sending {"model": "flash"}) is a stronger
@@ -1426,6 +1577,14 @@ async def chat_completions(request: Request):
     body["messages"] = inject_memory(messages, memory_block)
 
     is_streaming = bool(body.get("stream"))
+
+    # a request may choose for itself ("inline_tools": true/false), for side-by-side tests on one server
+    explicit = body.pop("inline_tools", None)
+    use_inline = bool(explicit) if explicit is not None else _inline_mode.get(conv, INLINE_TOOLS)
+    if use_inline and inline_supported() and inline_tools.usable(body["messages"]):
+        return await _inline_reply(body, user_query, is_streaming, inline_executor,
+                                   switch_wording if offer_switch else None,
+                                   style="human" if switch_wording == "human" else "plain")
 
     if backend_state.is_remote:
         remote_key = backend_state.key
@@ -1522,6 +1681,9 @@ async def chat_completions(request: Request):
                 break
             tool_calls = message.get("tool_calls") or []
             ours = [tc for tc in tool_calls if tc.get("function", {}).get("name") in MEMORY_TOOL_NAMES]
+            if tool_calls and ours and len(ours) != len(tool_calls):
+                await _run_switch_calls(ours)
+                message["tool_calls"] = [tc for tc in tool_calls if tc.get("function", {}).get("name") != "inline_mode"]
             if not tool_calls or len(ours) != len(tool_calls):
                 break
             tool_rounds += 1
@@ -1747,7 +1909,21 @@ async def chat_completions(request: Request):
                         break
                     continue
 
-                # Not a (pure) tool round: whatever was held belongs to the client.
+                # Not a (pure) tool round: whatever was held belongs to the client -- but a switch call
+                # beside the client's calls is run here and left out (the client has no such tool)
+                switch_idx = {i for i, p in tool_call_parts.items() if p.get("name") == "inline_mode"}
+                if switch_idx and len(switch_idx) < len(tool_call_parts):
+                    await _run_switch_calls([{"function": {"name": "inline_mode",
+                                                           "arguments": tool_call_parts[i]["arguments"]}}
+                                             for i in sorted(switch_idx)])
+                    for chunk in held_chunks:
+                        for ch in chunk.get("choices") or []:
+                            d = ch.get("delta") or {}
+                            if d.get("tool_calls"):
+                                d["tool_calls"] = [t for t in d["tool_calls"] if t.get("index", 0) not in switch_idx]
+                                if not d["tool_calls"]:
+                                    d.pop("tool_calls")
+                    tool_call_parts = {i: p for i, p in tool_call_parts.items() if i not in switch_idx}
                 for chunk in held_chunks:
                     delta = (chunk.get("choices") or [{}])[0].get("delta", {})
                     if delta.get("content"):
@@ -1848,6 +2024,118 @@ async def chat_completions(request: Request):
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(stream_and_capture(), media_type="text/event-stream")
+
+
+async def _run_switch_calls(calls):
+    for tc in calls:
+        fn = tc.get("function", {})
+        if fn.get("name") != "inline_mode":
+            continue
+        try:
+            arguments = json.loads(fn.get("arguments") or "{}")
+        except json.JSONDecodeError:
+            arguments = {}
+        await execute_memory_tool("inline_mode", arguments)
+
+
+async def _inline_reply(body: dict, user_query: str, is_streaming: bool, executor: str | None = None,
+                        switch_wording: str | None = None, style: str = "plain"):
+    """One reply through inline_tools.run: streamed as OpenAI chunks (reasoning, then content, then the client's
+    tool calls), or gathered into one message. Stored and logged like the other paths."""
+    cfg = EXTERNAL_VARIANTS[backend_state.key]
+    backend_url, model = cfg["base_url"], cfg.get("served_model") or body.get("model")
+    completion_id, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+    t0 = time.time()
+
+    def chunk(delta, finish=None):
+        return ("data: " + json.dumps({"id": completion_id, "object": "chat.completion.chunk", "created": created,
+                                       "model": body.get("model"), "choices": [{"index": 0, "delta": delta,
+                                                                                "finish_reason": finish}]})
+                + "\n\n")
+
+    def finish_up(info):
+        calls = info["tool_calls"]
+        parts = {i: {"id": c["id"], "name": c["function"]["name"], "arguments": c["function"]["arguments"]}
+                 for i, c in enumerate(calls)}
+        _log_stream_end(info["finish_reason"], parts, info["content"], info["stats"]["inline_calls"], 0, t0,
+                        info["reasoning"], {"inline": {k: v for k, v in info["stats"].items()}})
+        stored = info["content"].strip()
+        if calls:
+            stored = (stored + "\n\n" if stored else "") + "[tool calls]\n" + "\n".join(
+                f"{c['function']['name']}({c['function']['arguments']})" for c in calls)
+        if stored:
+            task = asyncio.create_task(asyncio.to_thread(remember, user_query, stored, info["reasoning"]))
+            _background_writes.add(task)
+            task.add_done_callback(_background_writes.discard)
+        log.info("inline reply: %d memory lines, %d segments, %d tokens, %.1f s, holds %d, closed %d, loops %d, "
+                 "think-closed %d, interrupts %s ms", info["stats"]["inline_calls"], info["stats"]["segments"],
+                 info["stats"]["tokens"], time.time() - t0, info["stats"]["holds"], info["stats"]["closed"],
+                 info["stats"]["loops"], info["stats"]["think_closed"], info["stats"]["interrupt_ms"])
+
+    client_names = [(t.get("function") or {}).get("name") for t in body.get("tools") or []]
+    client_names = [n for n in client_names if n and n not in MEMORY_TOOL_NAMES] if executor else []
+
+    async def execute(name, args):
+        if name in MEMORY_TOOL_NAMES:
+            return await execute_memory_tool(name, args)
+        # one of the client's own tools, run by the executor the client named for this request
+        try:
+            async with httpx.AsyncClient(timeout=120) as c:
+                r = await c.post(executor, json={"name": name, "arguments": args})
+            r.raise_for_status()
+            out = r.json()
+            return str(out.get("result", out)) if isinstance(out, dict) else str(out)
+        except Exception as e:
+            return f"error: the tool {name} could not be run ({e})"
+
+    gen = inline_tools.run(body, backend_url, model, execute, log, detect_loop=detect_repetition,
+                           inline_client_tools=client_names,
+                           extra_note=inline_switch_note(switch_wording) if switch_wording else "",
+                           style=style)
+
+    if not is_streaming:
+        reasoning, content, info = [], [], None
+        try:
+            async for kind, val in gen:
+                if kind == "reasoning":
+                    reasoning.append(val)
+                elif kind == "content":
+                    content.append(val)
+                else:
+                    info = val
+        except Exception as e:
+            log.error("inline reply failed: %s", e)
+            return JSONResponse({"error": f"inline reply failed: {e}"}, status_code=502)
+        finish_up(info)
+        msg = {"role": "assistant", "content": info["content"], "reasoning_content": info["reasoning"]}
+        if info["tool_calls"]:
+            msg["tool_calls"] = info["tool_calls"]
+        return JSONResponse({"id": completion_id, "object": "chat.completion", "created": created,
+                             "model": body.get("model"),
+                             "choices": [{"index": 0, "message": msg, "finish_reason": info["finish_reason"]}]})
+
+    async def stream():
+        yield chunk({"role": "assistant", "content": ""})
+        try:
+            async for kind, val in gen:
+                if kind == "reasoning":
+                    yield chunk({"reasoning_content": val})
+                elif kind == "content":
+                    yield chunk({"content": val})
+                else:
+                    for i, c in enumerate(val["tool_calls"]):
+                        yield chunk({"tool_calls": [{"index": i, "id": c["id"], "type": "function",
+                                                     "function": c["function"]}]})
+                    yield chunk({}, val["finish_reason"])
+                    finish_up(val)
+        except Exception as e:
+            log.error("inline stream failed: %s", e)
+            yield "data: " + json.dumps({"error": f"inline reply failed: {e}"}) + "\n\n"
+        finally:
+            await gen.aclose()
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
 
 
 STREAM_LOG = os.path.join(LOG_DIR, "stream-ends.jsonl")
@@ -2009,9 +2297,18 @@ def _run_server(key, n_agents, router_enabled=True, memory_enabled=True, lan=Fal
     backend_state.memory_enabled = memory_enabled
     backend_state.lan = lan
     if memory_enabled:
-        from ASMC_API import create_memory  # noqa: E402 -- lazy, see the note at the import site
-        memory = create_memory(verbose=False)
-        print(f"ASMC memory ready: {memory.get_statistics()}")
+        if os.environ.get("ASMC_SERVER"):
+            # A shared memory server (asmc_server.py) owns the store, so several programs can use it at once.
+            from asmc_client import RemoteMemory  # noqa: E402
+            memory = RemoteMemory(os.environ["ASMC_SERVER"], mind=DEFAULT_MIND or None,
+                                  per_mind=os.environ.get("ASMC_SERVER_PER_MIND", "") not in ("", "0", "false"),
+                                  block_chars=MEMORY_BLOCK_CHARS, recall_chars=MEMORY_PART_CHARS)
+            print(f"ASMC memory through the server {memory.url}: {memory.health()}\n{memory.status_text()}")
+        else:
+            from asmc_service import MemoryService  # noqa: E402 -- lazy, see the note at the import site
+            memory = MemoryService(os.environ["ASMC_STORE_DIR"], ASMC_PATH, log=log.info,
+                                   block_chars=MEMORY_BLOCK_CHARS, recall_chars=MEMORY_PART_CHARS)
+            print(f"ASMC memory ready: {memory.store}\n{memory.status_text()}")
     else:
         memory = None
         print("ASMC memory disabled (--no-memory) -- plain stateless proxy: no injection, "
@@ -2279,6 +2576,79 @@ def list_variants():
         print(f"{key}: {v['label']}  [REMOTE, {key_status}]")
 
 
+def memory_command(what: str, rest: list, store: str | None = None):
+    """manage.py memory ...: work on a store while no server holds it (one owner per store)."""
+    # --store may come anywhere on the line: argparse hands everything after the subcommand to `rest`, so a
+    # --store written after the subcommand's own arguments lands there and must be taken out, not passed on
+    # (2026-12-23: a --store after them was ignored and the default store was opened instead).
+    rest = list(rest)
+    while "--store" in rest:
+        i = rest.index("--store")
+        if i + 1 >= len(rest):
+            sys.exit("--store needs a folder")
+        store = rest[i + 1]
+        del rest[i:i + 2]
+    for a in list(rest):
+        if a.startswith("--store="):
+            store = a.split("=", 1)[1]
+            rest.remove(a)
+    if what == "load":
+        # Never defaults to ASMC_STORE_DIR: loading makes a new store, and the default store is a mind's own.
+        mind = None
+        if "--mind" in rest:
+            i = rest.index("--mind")
+            mind = rest[i + 1] if i + 1 < len(rest) else sys.exit("--mind needs a name")
+            del rest[i:i + 2]
+        if not rest or not store:
+            sys.exit("usage: manage.py memory load EXPORT_FOLDER --store NEW_STORE_FOLDER [--mind NAME]\n"
+                     "(the new store folder must not exist yet; the export is never changed)")
+        from asmc_service import load_export  # noqa: E402
+        out = load_export(rest[0], store, default_mind=mind, asmc_path=ASMC_PATH)
+        if not out.get("ok"):
+            sys.exit(json.dumps(out, indent=1))
+        st = out["stats"] or {}
+        print(f"loaded into {out['path']}: {out['files']} files checked and copied, records {out['lmdb_records']}, "
+              f"read check ok ({out['recall_count']} memories recalled)\n"
+              f"use it: ASMC_STORE_DIR={out['path']} manage.py start ...")
+        return
+    store = os.path.abspath(os.path.expanduser(store or os.environ["ASMC_STORE_DIR"]))
+    print(f"store: {store}", file=sys.stderr)
+    if what in ("backfill", "import-claudeai", "import-sources"):
+        script = os.path.join(BASE_DIR, "tools", {"backfill": "backfill.py", "import-claudeai": "import_claudeai.py",
+                                                  "import-sources": "import_sources.py"}[what])
+        sys.exit(subprocess.call([sys.executable, script, "--store", store] + list(rest)))
+    if what == "exclude":
+        if not rest:
+            sys.exit("give a project path to exclude")
+        with open(os.path.join(store, "excluded-projects.txt"), "a", encoding="utf-8") as f:
+            f.write(rest[0].rstrip("/") + "\n")
+        print(f"excluded: {rest[0]} (no memory is read or written for it)")
+        return
+    from asmc_service import MemoryService, StoreBusy  # noqa: E402
+    try:
+        svc = MemoryService(store, ASMC_PATH)
+    except StoreBusy as e:
+        sys.exit(f"{e}\n(if it is this manage.py's server, stop it first: manage.py stop)")
+    try:
+        if what == "status":
+            print(svc.status_text())
+        elif what == "export":
+            if not rest:
+                sys.exit("give a destination folder, e.g. manage.py memory export /mnt/backup")
+            out = svc.export(rest[0])
+            print(json.dumps(out, indent=1) if not out.get("ok") else
+                  f"exported to {out['path']} ({out['bytes'] // 2**20} MB, {out['files']} files, records "
+                  f"{out['lmdb_records']})")
+        elif what == "viewer":
+            out = svc.viewer()
+            print(f"{out['memories']} memories drawn: {out['url']}")
+        elif what == "sleep":
+            out = svc.sleep(wait=True)
+            print(out.get("line") or out.get("error") or out)
+    finally:
+        svc.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="action")
@@ -2322,6 +2692,13 @@ def main():
                               "by default stop (and Ctrl+C) tear it down so no model is left behind")
     sub.add_parser("status", help="Show what's running")
     sub.add_parser("list", help="List available variants")
+    p_mem = sub.add_parser("memory", help="The memory store: status, export, load, viewer, sleep, backfill, import")
+    p_mem.add_argument("what", choices=["status", "export", "viewer", "sleep", "backfill", "import-claudeai",
+                                        "import-sources", "exclude", "load"])
+    p_mem.add_argument("rest", nargs=argparse.REMAINDER,
+                       help="export: destination folder; load: an export folder (with --store NEW and optional --mind NAME); exclude: a project path; backfill / import-claudeai / import-sources: "
+                            "their own options (--help shows them)")
+    p_mem.add_argument("--store", default=None, help="another store folder (default: ASMC_STORE_DIR / memory/)")
     # Internal only -- used by start(..., detach=True) to re-exec itself; not
     # meant to be run by hand (though it's harmless if you do: it's exactly
     # the foreground path, just invoked under a different subcommand name).
@@ -2373,6 +2750,8 @@ def main():
         status()
     elif action == "list":
         list_variants()
+    elif action == "memory":
+        memory_command(args.what, args.rest, args.store)
 
 
 if __name__ == "__main__":
