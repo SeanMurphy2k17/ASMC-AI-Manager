@@ -22,6 +22,10 @@ import subprocess
 import sys
 import tarfile
 import urllib.request
+import logging
+
+# huggingface_hub's HTTP client logs every request at INFO through manage.py's root logger.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 GB = 1000 ** 3
 
@@ -42,7 +46,7 @@ SOURCES = {
 # Qwen4 on llama.cpp: Unsloth's GGUF quants (two parts each), largest first, with total sizes in GB.
 QWEN4_GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 QWEN4_GGUF_QUANTS = [("UD-IQ4_XS", 32.0), ("UD-IQ3_XXS", 28.7), ("UD-Q2_K_XL", 27.7), ("UD-IQ2_M", 26.6),
-                     ("UD-IQ2_XXS", 23.4)]
+                     ("UD-IQ2_XXS", 23.4), ("UD-IQ1_M", 22.3)]
 QWEN4_PACK_SOURCE = ("jesdga/Qwen4-35B-A3B-Basalt", "Qwen4-35B-A3B-NVFP4.basalt", 34.4)
 
 LLAMA_REPO = "https://github.com/ggml-org/llama.cpp"
@@ -318,14 +322,26 @@ def _ram_gb():
     return 0.0
 
 
-def qwen4_quant():
-    """The largest Qwen4 GGUF that fits in this machine's VRAM plus most of its RAM.
-    Returns (quant, size_gb, budget_gb); quant is None if even the smallest doesn't fit."""
-    budget = _vram_gb() + 0.75 * _ram_gb() - 4
+def qwen4_quant(models_dir=None):
+    """The ideal Qwen4 GGUF for this machine: the largest that fits its VRAM plus most of its RAM and,
+    when models_dir is given, the free disk space there (with 2 GB to spare).
+    Returns (quant, size_gb, why); quant is None if even the smallest doesn't fit."""
+    memory = _vram_gb() + 0.75 * _ram_gb() - 4
+    disk = _free_bytes(models_dir) / GB - 2 if models_dir else float("inf")
     for quant, size in QWEN4_GGUF_QUANTS:
-        if size <= budget:
-            return quant, size, budget
-    return None, QWEN4_GGUF_QUANTS[-1][1], budget
+        if size <= memory and size <= disk:
+            limit = "memory" if size <= disk or disk >= memory else "disk"
+            bigger = [q for q, sz in QWEN4_GGUF_QUANTS if sz > size and sz <= memory]
+            why = (f"the largest that fits this machine's {_vram_gb():.0f} GB GPU plus {_ram_gb():.0f} GB RAM"
+                   if not bigger else
+                   f"the largest that fits the {disk + 2:.0f} GB free on disk; with more free space it would take "
+                   f"{bigger[0]} (fits the {_vram_gb():.0f} GB GPU plus {_ram_gb():.0f} GB RAM)")
+            return quant, size, why
+    smallest = QWEN4_GGUF_QUANTS[-1][1]
+    why = (f"even the smallest ({smallest:.0f} GB) needs more than "
+           + (f"the {disk + 2:.0f} GB free on disk" if smallest > disk else
+              f"this machine's GPU plus RAM can hold"))
+    return None, smallest, why
 
 
 def qwen4_gguf_items(quant):
@@ -351,8 +367,8 @@ def status(key, mg):
     """A short tag for the menu: '' when ready, else what's missing."""
     if key == "q4":
         if not os.path.exists(mg.VARIANTS["q4"]["model_path"]):
-            quant, size, _ = qwen4_quant()
-            return f"  [not downloaded, {size:.0f} GB]"
+            quant, size, _ = qwen4_quant(mg.MODELS_DIR)
+            return f"  [not downloaded, {quant or 'none fits'}, {size:.0f} GB]"
         return "" if llama_ready(mg.LLAMA_SERVER) else "  [needs llama.cpp]"
     if key == "qwen4" and not basalt_can_run()[0]:
         return "  [this GPU isn't RTX 50-series: runs on llama.cpp here]"
@@ -383,13 +399,13 @@ def status(key, mg):
 def ensure(key, mg, router_enabled):
     """Make `key` runnable, asking before each download or build. Returns (ok, router_enabled)."""
     if key == "q4" and not os.path.exists(mg.VARIANTS["q4"]["model_path"]):
-        quant, size, budget = qwen4_quant()
+        quant, size, why = qwen4_quant(mg.MODELS_DIR)
         if quant is None:
-            print(f"Qwen4's smallest GGUF ({size:.0f} GB) needs more memory than this machine has "
-                  f"(about {budget:.0f} GB of GPU memory plus RAM to spare).")
+            print(f"Qwen4 can't be downloaded here: {why}. Free some space, or set ASMC_AI_MODELS_DIR "
+                  f"to a folder on a bigger drive.")
             return False, router_enabled
-        print(f"Qwen4 on llama.cpp: {quant} ({size:.0f} GB) is the largest that fits this machine's "
-              f"{_vram_gb():.0f} GB GPU plus {_ram_gb():.0f} GB RAM; what doesn't fit on the GPU stays in RAM.")
+        print(f"Qwen4 on llama.cpp: picked {quant} ({size:.0f} GB), {why}. "
+              f"What doesn't fit on the GPU stays in RAM.")
         if not _download_files(qwen4_gguf_items(quant), mg.MODELS_DIR):
             return False, router_enabled
         path = os.path.join(mg.MODELS_DIR, "qwen4-gguf", quant, f"Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
