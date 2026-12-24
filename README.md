@@ -8,13 +8,24 @@ agents and programs share, or as a full local LLM server with the memory built i
 No model or GPU needed. The memory server runs on its own, so a laptop, a desktop or a
 Raspberry Pi can host it for everything else on your network.
 
+It needs git and Python 3.10 or newer. A fresh Ubuntu or Debian install has Python but not git:
+
 ```bash
-git clone --recurse-submodules https://github.com/SeanMurphy2k17/ASMC-AI-Manager.git
-cd ASMC-AI-Manager
-python3 -m venv .venv
-.venv/bin/pip install numpy faiss-cpu lmdb nltk pyspellchecker   # all the server needs
+sudo apt install -y git python3-venv
+```
+
+Then, in one go (each step runs only if the one before it worked, so a failed clone stops there):
+
+```bash
+git clone --recurse-submodules https://github.com/SeanMurphy2k17/ASMC-AI-Manager.git && \
+cd ASMC-AI-Manager && \
+python3 -m venv .venv && \
+.venv/bin/pip install numpy faiss-cpu lmdb nltk pyspellchecker && \
 .venv/bin/python asmc_server.py --quick
 ```
+
+The clone makes the `ASMC-AI-Manager` folder; everything after it runs inside that folder. Later
+starts are just `cd ASMC-AI-Manager && .venv/bin/python asmc_server.py --quick`.
 
 It prints the address and a key:
 
