@@ -215,7 +215,13 @@ isn't on this machine yet with its size, and when you pick it, it offers to fetc
   Blackwell GPU (RTX 50-series) as its main card, driver 580+ and Ubuntu 24.04 or newer;
 - on any other GPU, picking `qwen4` runs Qwen4 on llama.cpp instead (the `q4` entry): it picks the
   largest of Unsloth's GGUF quants that fits the GPU plus RAM, and llama.cpp keeps what doesn't fit on
-  the GPU in RAM. On a 5090 limited to 11 GB of VRAM that gave about 60 tokens/s.
+  the GPU in RAM. On a 5090 limited to 11 GB of VRAM that gave about 60 tokens/s. Qwen4's GGUF
+  quants all carry the same 11.5 GB n-gram (engram) table, so even the smallest needs about 21 GB
+  of disk;
+- likewise `inkling` runs Inkling 2 Mini on llama.cpp off RTX 50-series (the `ik` entry), starting
+  from Unsloth's UD-Q4_K_M (16.6 GB) and going smaller when that doesn't fit. It needs a recent llama.cpp
+  (one that knows the looped `inkling2_loop` architecture, as a fresh build does); an older build is
+  offered an update and rebuild. On a 5090 limited to 11 GB of VRAM it gave about 21 tokens/s.
 
 Nothing is downloaded or built without a yes. What gets set up is saved in `local_settings.json`.
 `manage.py download KEY` does the same without starting a server, and `manage.py list` shows
@@ -231,6 +237,7 @@ what's ready.
 | Proteus | `unsloth/Qwen3.5-0.8B-GGUF` |
 | `qwen4` | `jesdga/Qwen4-35B-A3B-Basalt` (pack) and the latest Basalt release, on RTX 50-series |
 | `qwen4` elsewhere (`q4`) | `unsloth/Qwen4-35B-A3B-GGUF` |
+| `inkling` elsewhere (`ik`) | `unsloth/Inkling-2-Mini-GGUF` |
 
 Swap in your own models by editing `VARIANTS` (and `SOURCES` in `model_setup.py` for the download);
 only the files you list need to exist. `flash`, `basalt` and `inkling` run on engines and packs

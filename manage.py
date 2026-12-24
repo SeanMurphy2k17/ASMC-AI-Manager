@@ -221,6 +221,24 @@ if os.path.exists(QWEN4_GGUF) or not model_setup.basalt_can_run()[0]:
                    "--batch-size", "512", "--ubatch-size", "256"],
   }
 
+# Inkling 2 Mini on llama.cpp, for machines whose GPU can't run Basalt: picking `inkling` there lands
+# here. Unsloth's GGUF, one file; model_setup.py picks the quant (from UD-Q4_K_M down) and makes sure
+# the llama.cpp build knows its looped architecture (inkling2_loop, in llama.cpp master). No
+# --n-gpu-layers, so --fit keeps what doesn't fit on the GPU in RAM, as for q4.
+INKLING_GGUF = os.environ.get("INKLING_GGUF") or os.path.join(
+    MODELS_DIR, "inkling-gguf", "Inkling-2-Mini-UD-Q4_K_M.gguf")
+if os.path.exists(INKLING_GGUF) or not model_setup.basalt_can_run()[0]:
+  VARIANTS["ik"] = {
+    "label": "Inkling 2 Mini (GGUF, llama.cpp; what inkling runs on without an RTX 50-series GPU)",
+    "router_hint": (
+        "Inkling 2 Mini (Thinking Machines), 26B MoE with 5B active: strong at coding, agentic tool use "
+        "and search. Use it for coding and multi-step tool work."
+    ),
+    "model_path": INKLING_GGUF,
+    "extra_args": ["--cache-type-k", "q4_0", "--cache-type-v", "q4_0",
+                   "--batch-size", "512", "--ubatch-size", "256"],
+  }
+
 # Variants whose process lifecycle is NOT owned by this script -- each is an
 # already-running, OpenAI-compatible server on this same machine, started
 # and stopped separately (e.g. `strata launch` / `strata launch --stop`).
@@ -2590,8 +2608,9 @@ def get_ready(key, router_enabled=True):
     if key in remote_apis.REMOTE_VARIANTS:
         return router_enabled
     ok, router_enabled = model_setup.ensure(key, sys.modules[__name__], router_enabled)
-    if os.environ.get("QWEN4_GGUF") and "q4" in VARIANTS and VARIANTS["q4"]["model_path"] != os.environ["QWEN4_GGUF"]:
-        VARIANTS["q4"]["model_path"] = os.environ["QWEN4_GGUF"]
+    for env, k in (("QWEN4_GGUF", "q4"), ("INKLING_GGUF", "ik")):
+        if os.environ.get(env) and k in VARIANTS and VARIANTS[k]["model_path"] != os.environ[env]:
+            VARIANTS[k]["model_path"] = os.environ[env]
     if not ok:
         sys.exit(f"'{key}' isn't ready on this machine yet; nothing was started.")
     if ok == "restart":

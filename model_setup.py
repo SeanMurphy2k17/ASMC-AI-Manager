@@ -47,6 +47,12 @@ SOURCES = {
 QWEN4_GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 QWEN4_GGUF_QUANTS = [("UD-IQ4_XS", 32.0), ("UD-IQ3_XXS", 28.7), ("UD-Q2_K_XL", 27.7), ("UD-IQ2_M", 26.6),
                      ("UD-IQ2_XXS", 23.4), ("UD-IQ1_M", 22.3)]
+# Inkling 2 Mini on llama.cpp (one file per quant). The list starts at the middle of Unsloth's range
+# (Sean 12-24: "lets grab inklings mid"): UD-Q4_K_M first, smaller ones when that doesn't fit.
+INKLING_GGUF_REPO = "unsloth/Inkling-2-Mini-GGUF"
+INKLING_GGUF_QUANTS = [("UD-Q4_K_M", 16.6), ("UD-IQ4_XS", 15.7), ("UD-Q3_K_XL", 13.6), ("UD-IQ3_XXS", 11.7),
+                       ("UD-Q2_K_XL", 9.1), ("UD-IQ2_XXS", 8.5), ("UD-IQ1_M", 8.0)]
+INKLING_ARCH = b"inkling2_loop"          # the GGUF's general.architecture; llama.cpp master has it
 QWEN4_PACK_SOURCE = ("jesdga/Qwen4-35B-A3B-Basalt", "Qwen4-35B-A3B-NVFP4.basalt", 34.4)
 
 LLAMA_REPO = "https://github.com/ggml-org/llama.cpp"
@@ -168,8 +174,30 @@ def llama_ready(llama_server):
     return bool(llama_server) and (os.path.isfile(llama_server) or shutil.which(llama_server) is not None)
 
 
-def build_llama(base_dir):
-    """Clone and build llama.cpp's server into engines/llama.cpp. Returns the binary's path or None."""
+def llama_supports(llama_server, arch):
+    """Whether this llama.cpp build knows a model architecture: its name is in libllama (or the binary,
+    for static builds). Unknown layouts count as yes, so a working build is never refused on a guess."""
+    path = shutil.which(llama_server) or llama_server
+    if not path or not os.path.isfile(path):
+        return False
+    folder = os.path.dirname(os.path.realpath(path))
+    libs = [os.path.join(folder, f) for f in os.listdir(folder) if f.startswith("libllama")]
+    for f in libs + [os.path.realpath(path)]:
+        tail = b""
+        with open(f, "rb") as fh:
+            while True:
+                chunk = fh.read(1 << 22)
+                if not chunk:
+                    break
+                if arch in tail + chunk:
+                    return True
+                tail = chunk[-len(arch):]
+    return not libs and os.path.getsize(path) < (1 << 20)    # a tiny wrapper script: can't tell
+
+
+def build_llama(base_dir, update=False):
+    """Clone and build llama.cpp's server into engines/llama.cpp (update=True fetches the newest source
+    first, for model architectures added since the last build). Returns the binary's path or None."""
     tools = [t for t in ("git", "cmake", "g++") if not shutil.which(t)]
     if tools:
         print(f"Building llama.cpp needs {', '.join(tools)}, which this machine doesn't have. On Ubuntu or Debian:\n"
@@ -192,6 +220,9 @@ def build_llama(base_dir):
     if not os.path.isdir(os.path.join(src, ".git")):
         os.makedirs(os.path.dirname(src), exist_ok=True)
         subprocess.run(["git", "clone", "--depth", "1", LLAMA_REPO, src], check=True)
+    elif update:
+        subprocess.run(["git", "-C", src, "fetch", "--depth", "1", "origin"], check=True)
+        subprocess.run(["git", "-C", src, "checkout", "--detach", "FETCH_HEAD"], check=True)
     cfg = ["cmake", "-S", src, "-B", os.path.join(src, "build"), "-DCMAKE_BUILD_TYPE=Release",
            "-DLLAMA_CURL=OFF"]
     if nvcc:
@@ -322,26 +353,37 @@ def _ram_gb():
     return 0.0
 
 
-def qwen4_quant(models_dir=None):
-    """The ideal Qwen4 GGUF for this machine: the largest that fits its VRAM plus most of its RAM and,
+def pick_quant(quants, models_dir=None):
+    """The largest quant in `quants` (largest first) that fits this machine's VRAM plus most of its RAM and,
     when models_dir is given, the free disk space there (with 2 GB to spare).
     Returns (quant, size_gb, why); quant is None if even the smallest doesn't fit."""
     memory = _vram_gb() + 0.75 * _ram_gb() - 4
     disk = _free_bytes(models_dir) / GB - 2 if models_dir else float("inf")
-    for quant, size in QWEN4_GGUF_QUANTS:
+    for quant, size in quants:
         if size <= memory and size <= disk:
-            limit = "memory" if size <= disk or disk >= memory else "disk"
-            bigger = [q for q, sz in QWEN4_GGUF_QUANTS if sz > size and sz <= memory]
+            bigger = [q for q, sz in quants if sz > size and sz <= memory]
             why = (f"the largest that fits this machine's {_vram_gb():.0f} GB GPU plus {_ram_gb():.0f} GB RAM"
                    if not bigger else
                    f"the largest that fits the {disk + 2:.0f} GB free on disk; with more free space it would take "
                    f"{bigger[0]} (fits the {_vram_gb():.0f} GB GPU plus {_ram_gb():.0f} GB RAM)")
             return quant, size, why
-    smallest = QWEN4_GGUF_QUANTS[-1][1]
+    smallest = quants[-1][1]
     why = (f"even the smallest ({smallest:.0f} GB) needs more than "
            + (f"the {disk + 2:.0f} GB free on disk" if smallest > disk else
               f"this machine's GPU plus RAM can hold"))
     return None, smallest, why
+
+
+def qwen4_quant(models_dir=None):
+    return pick_quant(QWEN4_GGUF_QUANTS, models_dir)
+
+
+def inkling_quant(models_dir=None):
+    return pick_quant(INKLING_GGUF_QUANTS, models_dir)
+
+
+def inkling_gguf_path(models_dir, quant):
+    return os.path.join(models_dir, "inkling-gguf", f"Inkling-2-Mini-{quant}.gguf")
 
 
 def qwen4_gguf_items(quant):
@@ -350,15 +392,20 @@ def qwen4_gguf_items(quant):
             for i in (1, 2)]
 
 
+GGUF_FALLBACK = {"qwen4": ("q4", "Qwen4"), "inkling": ("ik", "Inkling 2 Mini")}
+
+
 def pick_engine(key):
-    """qwen4 runs on Basalt where the GPU is Blackwell, and on llama.cpp (the q4 entry) everywhere else."""
-    if key != "qwen4":
+    """qwen4 and inkling run on Basalt where the GPU is Blackwell, and on llama.cpp (the q4 / ik entries)
+    everywhere else."""
+    if key not in GGUF_FALLBACK:
         return key
     ok, why = basalt_can_run()
     if ok:
         return key
-    print(f"Basalt can't run here ({why.split(';')[-1].strip()}), so Qwen4 runs on llama.cpp on this machine.")
-    return "q4"
+    other, name = GGUF_FALLBACK[key]
+    print(f"Basalt can't run here ({why.split(';')[-1].strip()}), so {name} runs on llama.cpp on this machine.")
+    return other
 
 
 # --- what manage.py calls ---------------------------------------------------------------------
@@ -370,7 +417,14 @@ def status(key, mg):
             quant, size, _ = qwen4_quant(mg.MODELS_DIR)
             return f"  [not downloaded, {quant or 'none fits'}, {size:.0f} GB]"
         return "" if llama_ready(mg.LLAMA_SERVER) else "  [needs llama.cpp]"
-    if key == "qwen4" and not basalt_can_run()[0]:
+    if key == "ik":
+        if not os.path.exists(mg.VARIANTS["ik"]["model_path"]):
+            quant, size, _ = inkling_quant(mg.MODELS_DIR)
+            return f"  [not downloaded, {quant or 'none fits'}, {size:.0f} GB]"
+        if not llama_ready(mg.LLAMA_SERVER):
+            return "  [needs llama.cpp]"
+        return "" if llama_supports(mg.LLAMA_SERVER, INKLING_ARCH) else "  [needs a newer llama.cpp]"
+    if key in GGUF_FALLBACK and not basalt_can_run()[0]:
         return "  [this GPU isn't RTX 50-series: runs on llama.cpp here]"
     if key in SOURCES:
         missing = [s for s in SOURCES[key] if not os.path.exists(os.path.join(mg.MODELS_DIR, s[2], s[1]))]
@@ -411,6 +465,36 @@ def ensure(key, mg, router_enabled):
         path = os.path.join(mg.MODELS_DIR, "qwen4-gguf", quant, f"Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
         save_setting(mg.BASE_DIR, "QWEN4_GGUF", path)
         mg.VARIANTS["q4"]["model_path"] = path
+    if key == "ik" and not os.path.exists(mg.VARIANTS["ik"]["model_path"]):
+        quant, size, why = inkling_quant(mg.MODELS_DIR)
+        if quant is None:
+            print(f"Inkling 2 Mini can't be downloaded here: {why}. Free some space, or set ASMC_AI_MODELS_DIR "
+                  f"to a folder on a bigger drive.")
+            return False, router_enabled
+        print(f"Inkling 2 Mini on llama.cpp: picked {quant} ({size:.0f} GB), {why}. "
+              f"What doesn't fit on the GPU stays in RAM.")
+        name = os.path.basename(inkling_gguf_path(mg.MODELS_DIR, quant))
+        if not _download_files([(INKLING_GGUF_REPO, name, "inkling-gguf", size)], mg.MODELS_DIR):
+            return False, router_enabled
+        path = inkling_gguf_path(mg.MODELS_DIR, quant)
+        save_setting(mg.BASE_DIR, "INKLING_GGUF", path)
+        mg.VARIANTS["ik"]["model_path"] = path
+    if key == "ik":
+        if not llama_ready(mg.LLAMA_SERVER):
+            binary = build_llama(mg.BASE_DIR)
+        elif not llama_supports(mg.LLAMA_SERVER, INKLING_ARCH):
+            print("This llama.cpp build is older than its Inkling 2 Mini support, so it needs the newest source "
+                  "and a rebuild.")
+            binary = build_llama(mg.BASE_DIR, update=True)
+        else:
+            binary = mg.LLAMA_SERVER
+        if not binary:
+            return False, router_enabled
+        if not llama_supports(binary, INKLING_ARCH):
+            print(f"{binary} still doesn't know Inkling 2 Mini's architecture; nothing was started.")
+            return False, router_enabled
+        mg.LLAMA_SERVER = binary
+        return True, router_enabled
     if key == "q4":
         if not llama_ready(mg.LLAMA_SERVER):
             binary = build_llama(mg.BASE_DIR)
