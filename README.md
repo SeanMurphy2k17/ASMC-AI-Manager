@@ -1,5 +1,78 @@
 # ASMC AI Manager
 
+Long-term memory for any AI, on your own machine. Run it as a memory server that your models,
+agents and programs share, or as a full local LLM server with the memory built in.
+
+## Quick start: a memory server in one command
+
+No model or GPU needed. The memory server runs on its own, so a laptop, a desktop or a
+Raspberry Pi can host it for everything else on your network.
+
+```bash
+git clone --recurse-submodules https://github.com/SeanMurphy2k17/ASMC-AI-Manager.git
+cd ASMC-AI-Manager
+python3 -m venv .venv
+.venv/bin/pip install numpy faiss-cpu lmdb nltk pyspellchecker   # all the server needs
+.venv/bin/python asmc_server.py --quick
+```
+
+It prints the address and a key:
+
+```
+  Address:  http://192.168.0.20:8765
+  User:     sean
+  Key:      9h_sr0hNz...
+
+  The key is shown this once; only its hash is kept. Save it now.
+```
+
+Keep that terminal open; Ctrl+C stops the server and closes every store cleanly. Stores live in
+`~/asmc-server/` (one per user). The first start downloads a few small NLTK datasets once.
+
+**Use it** from any machine on your network, with the address and key it printed:
+
+```bash
+export ASMC_SERVER=http://192.168.0.20:8765
+export ASMC_SERVER_TOKEN=<your key>
+export ASMC_MIND=sean
+export ASMC_SERVER_PER_MIND=1
+python3 manage.py start ...           # this repo's LLM server, now using the shared memory
+```
+
+From your own Python program:
+
+```python
+from asmc_client import RemoteMemory      # one file, standard library only: copy it anywhere
+mem = RemoteMemory("http://192.168.0.20:8765", mind="sean", token="<your key>", per_mind=True)
+mem.remember("Should the cache be per user?", "Yes, per user.",
+             reasoning="Sessions leak between users otherwise.", metadata={"project": "my-app"})
+print(mem.context("how is the cache keyed?", project="my-app")["text"])   # the memory block for a prompt
+print(mem.recall("cache"))                                                 # a search
+```
+
+Or plain HTTP from any language:
+
+```bash
+curl -s http://192.168.0.20:8765/m/sean/recall -H 'Authorization: Bearer <your key>' \
+  -H 'Content-Type: application/json' -d '{"query": "cache"}'
+```
+
+**More options:**
+
+| Command | What it does |
+|---|---|
+| `asmc_server.py --quick` | Reachable on your network, with a key. |
+| `asmc_server.py --quick --local-only` | This machine only. |
+| `asmc_server.py --quick --user alice` | Makes a key for someone else, with their own store. If the server is already running, it picks up the new key without a restart. |
+| `asmc_server.py --quick --new-key` | Makes a new key if you lost yours. |
+| `asmc_server.py --quick --port 9000 --home /srv/asmc` | Another port or storage folder. |
+
+The server has no TLS of its own, so keep it on a network you trust, or put a TLS proxy in front
+of it. Every route, the shared-store layout and hosting for many people are in
+[The ASMC server](#the-asmc-server).
+
+## The full LLM server
+
 A local, OpenAI-compatible LLM server with long-term memory built in.
 
 One script, `manage.py`, gives every client (VS Code, Copilot-style extensions, scripts, `curl`)

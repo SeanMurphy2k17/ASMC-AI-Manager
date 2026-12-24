@@ -21,6 +21,11 @@ you keep open (or as a service); Ctrl+C closes every store cleanly.
   asmc_server.py --store ~/asmc-shared --port 8765
   asmc_server.py --stores-root ~/asmc-minds --port 8765 --socket /tmp/asmc.sock
 
+The one-command start (picks the address, makes a key, prints both; stores under ~/asmc-server):
+  asmc_server.py --quick                    # reachable on your network, with a key
+  asmc_server.py --quick --local-only       # this machine only
+  asmc_server.py --quick --user alice       # a key for another person (each user gets their own store)
+
 Hosting several people (one store each):
   asmc_server.py --tokens /srv/asmc/tokens.json --add-user alice      # prints alice's token once; keep it
   asmc_server.py --stores-root /srv/asmc/stores --tokens /srv/asmc/tokens.json --idle-close 600 \
@@ -385,13 +390,51 @@ def make_handler(stores: Stores, token: str | None, log, users: Users | None = N
     return Handler
 
 
+def lan_address() -> str:
+    """This machine's address on the local network: the one the system would send from. A UDP connect sends no
+    packet; it only asks the routing table. Falls back to 127.0.0.1 when there is no network."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def quick_banner(shown: str, port: int, user: str, key: str | None, tokens: str) -> str:
+    url = f"http://{shown}:{port}"
+    lines = ["", "=" * 72, "  ASMC memory server", "",
+             f"  Address:  {url}", f"  User:     {user}"]
+    if key:
+        lines += [f"  Key:      {key}", "",
+                  "  The key is shown this once; only its hash is kept. Save it now.",
+                  "  Lost it? Run again with --new-key."]
+    else:
+        lines += ["  Key:      already made earlier (only its hash is kept, so it can't be shown again).",
+                  "            Lost it? Run again with --new-key."]
+    lines += ["", "  Use it from another machine or program:",
+              f"    export ASMC_SERVER={url}",
+              f"    export ASMC_SERVER_TOKEN={key or '<your key>'}",
+              f"    export ASMC_MIND={user}",
+              "    export ASMC_SERVER_PER_MIND=1",
+              "    python3 manage.py start ...        # or any program using asmc_client.RemoteMemory",
+              "", "  Or with curl:",
+              f"    curl -s {url}/m/{user}/status -H 'Authorization: Bearer {key or '<your key>'}'",
+              "", f"  Add a key for someone else: asmc_server.py --quick --user NAME   (keys in {tokens})",
+              "  No TLS: keep it on a network you trust, or put a TLS proxy in front.",
+              "  Ctrl+C stops it and closes every store cleanly.", "=" * 72, ""]
+    return "\n".join(lines)
+
+
 class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    where = ap.add_mutually_exclusive_group(required="--add-user" not in sys.argv and "--remove-user" not in sys.argv)
+    where = ap.add_mutually_exclusive_group(required=not {"--add-user", "--remove-user", "--quick"} & set(sys.argv))
     where.add_argument("--store", help="one store, shared by every mind that connects")
     where.add_argument("--stores-root", help="a folder holding one store per mind (/m/<mind>/...)")
     ap.add_argument("--host", default="127.0.0.1")
@@ -409,7 +452,46 @@ def main() -> int:
     ap.add_argument("--rate-per-min", type=int, default=0, help="per-user request limit per minute (0: none)")
     ap.add_argument("--allow-remote", action="store_true", help="allow a non-loopback --host (needs --token or --tokens)")
     ap.add_argument("--asmc-path", default=None, help="the ASMC library folder (default: ./asmc)")
+    ap.add_argument("--quick", action="store_true",
+                    help="one-command start: one store per user under --home, a key made and printed, the network "
+                         "address picked and printed")
+    ap.add_argument("--home", default="~/asmc-server", help="with --quick: where stores and the key file live")
+    ap.add_argument("--user", default=None, help="with --quick: whose key to make (default: your login name)")
+    ap.add_argument("--new-key", action="store_true", help="with --quick: make a new key even if the user has one")
+    ap.add_argument("--local-only", action="store_true", help="with --quick: listen on this machine only")
     args = ap.parse_args()
+
+    quick_key = None
+    if args.quick:
+        if args.store or args.stores_root or args.tokens:
+            ap.error("--quick picks its own store folder and key file under --home; leave out --store/--stores-root/--tokens")
+        home = os.path.abspath(os.path.expanduser(args.home))
+        os.makedirs(home, mode=0o700, exist_ok=True)
+        args.stores_root = os.path.join(home, "stores")
+        args.tokens = os.path.join(home, "tokens.json")
+        user = args.user or re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("USER") or "") or "me"
+        if not MIND_RE.match(user) or "/" in user:
+            ap.error(f"bad user name {user!r}: letters, digits, . _ - only, starting with a letter or digit")
+        found = load_users(args.tokens)
+        if args.new_key or not any(u.get("mind") == user for u in found.values()):
+            quick_key = secrets.token_urlsafe(32)
+            found[token_hash(quick_key)] = {"mind": user, "made": now_iso()}
+            save_users(args.tokens, found)
+        if args.local_only:
+            args.host, shown = "127.0.0.1", "127.0.0.1"
+        else:
+            args.host, shown, args.allow_remote = "0.0.0.0", lan_address(), True
+        args.quick_user, args.quick_shown = user, shown
+        probe = socket.socket()
+        probe.settimeout(1)
+        try:
+            running = probe.connect_ex(("127.0.0.1", args.port)) == 0
+        finally:
+            probe.close()
+        if running:     # a server already runs here: the key file is re-read on change, so the new key works now
+            print(quick_banner(shown, args.port, user, quick_key, args.tokens))
+            print(f"A server is already listening on port {args.port}; if that is the --quick server, it picks up this key without a restart.")
+            return 0
 
     if args.add_user or args.remove_user:
         if not args.tokens:
@@ -469,6 +551,8 @@ def main() -> int:
         os.chmod(args.socket, 0o600)         # this user only
     for s in servers:
         threading.Thread(target=s.serve_forever, daemon=True).start()
+    if args.quick:
+        print(quick_banner(args.quick_shown, args.port, args.quick_user, quick_key, args.tokens), flush=True)
     log(f"ASMC server: {'shared store ' + shared if shared else 'one store per mind under ' + root}")
     log(f"listening on http://{args.host}:{args.port}" + (f" and unix:{args.socket}" if args.socket else "")
         + (" (token required)" if args.token or args.tokens else "")
