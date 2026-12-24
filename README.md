@@ -203,14 +203,38 @@ default lineup:
 | `c` | Coder390, the default coder | `coder390/GGUF/Qwen3.8-27B-Coder390-EfficientThink-Q4LynnStyle-MTP.gguf` |
 | Proteus | Qwen3.5-0.8B, the router (CPU) | `router/Qwen3.5-0.8B-Q8_0.gguf` |
 
-Download with Hugging Face's tool, for example:
+**You don't have to download these yourself.** The `python3 manage.py` menu marks anything that
+isn't on this machine yet with its size, and when you pick it, it offers to fetch it:
 
-```bash
-.venv/bin/hf download <repo> <file.gguf> --local-dir models/
-```
+- the model files, from their public Hugging Face repos (resumable, with a disk-space check first);
+- llama.cpp's server, built from source into `engines/llama.cpp`, for the GPU when the CUDA compiler
+  (`nvcc`) is installed. The build needs `git`, `cmake` and a C++ compiler
+  (`sudo apt install -y git cmake build-essential`), plus the CUDA toolkit for the GPU build;
+- Basalt for `qwen4`, from its release archive into `engines/`, checked against the release's
+  checksum, with its Python packages and Basalt's own `basalt doctor` check. Basalt needs an NVIDIA
+  Blackwell GPU (RTX 50-series) as its main card, driver 580+ and Ubuntu 24.04 or newer;
+- on any other GPU, picking `qwen4` runs Qwen4 on llama.cpp instead (the `q4` entry): it picks the
+  largest of Unsloth's GGUF quants that fits the GPU plus RAM, and llama.cpp keeps what doesn't fit on
+  the GPU in RAM. On a 5090 limited to 11 GB of VRAM that gave about 60 tokens/s.
 
-Swap in your own models by editing `VARIANTS`; only the files you list need to exist.
-`manage.py list` shows which ones are present.
+Nothing is downloaded or built without a yes. What gets set up is saved in `local_settings.json`.
+`manage.py download KEY` does the same without starting a server, and `manage.py list` shows
+what's ready.
+
+| Key | Downloaded from |
+|---|---|
+| `r` | `unsloth/Qwen3.6-35B-A3B-GGUF` |
+| `u` | `llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF` |
+| `s` | `ManniX-ITA/Qwen3.6-27B-A3B-CoderX-MTP-GGUF` |
+| `v` | `unsloth/Qwen3.8-27B-GGUF` |
+| `c` | `nerkyor/Qwen3.8-27B-Coder390-EfficientThink-Opus5.5-GPT6Astra-Grok4.7-DSV4Pro-K3-SFT-RLOO-MTP-DFlash2` |
+| Proteus | `unsloth/Qwen3.5-0.8B-GGUF` |
+| `qwen4` | `jesdga/Qwen4-35B-A3B-Basalt` (pack) and the latest Basalt release, on RTX 50-series |
+| `qwen4` elsewhere (`q4`) | `unsloth/Qwen4-35B-A3B-GGUF` |
+
+Swap in your own models by editing `VARIANTS` (and `SOURCES` in `model_setup.py` for the download);
+only the files you list need to exist. `flash`, `basalt` and `inkling` run on engines and packs
+that are still set up by hand (below).
 
 Two more kinds of variant sit beside the local ones:
 

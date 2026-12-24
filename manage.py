@@ -58,6 +58,7 @@ if os.path.isdir(_VENV_DIR) and os.path.realpath(sys.prefix) != os.path.realpath
 # installed at all, and we want the re-exec to happen first.
 import remote_apis  # noqa: E402
 import inline_tools  # noqa: E402
+import model_setup  # noqa: E402
 
 # Memory tools inside the thinking (inline_tools.py, 2026-12-06): on a backend marked "inline_tools", recall,
 # journal_write and set_mood are JSON lines the model writes while it thinks, answered in place, instead of whole
@@ -200,6 +201,25 @@ VARIANTS = {
         ),
     },
 }
+
+# Qwen4-35B-A3B on llama.cpp, for machines whose GPU can't run Basalt (anything before RTX 50-series).
+# Picking `qwen4` there lands here. Unsloth's GGUF comes in two parts; llama-server is given the first.
+# No --n-gpu-layers: llama.cpp's --fit (on by default) then decides how much goes on the GPU and keeps
+# the rest of the experts in RAM, so a 12 GB card runs it. model_setup.py picks the quant that fits.
+QWEN4_GGUF = os.environ.get("QWEN4_GGUF") or os.path.join(
+    MODELS_DIR, "qwen4-gguf", "UD-IQ4_XS", "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+# Only offered where it's needed (or already downloaded), so Proteus never routes to a missing file.
+if os.path.exists(QWEN4_GGUF) or not model_setup.basalt_can_run()[0]:
+  VARIANTS["q4"] = {
+    "label": "Qwen4-35B-A3B (GGUF, llama.cpp; what qwen4 runs on without an RTX 50-series GPU)",
+    "router_hint": (
+        "Qwen4-35B-A3B, the newest general model: strong at reasoning, coding, writing and tool use. "
+        "Use it for hard or long tasks where the best answer matters more than speed."
+    ),
+    "model_path": QWEN4_GGUF,
+    "extra_args": ["--cache-type-k", "q4_0", "--cache-type-v", "q4_0",
+                   "--batch-size", "512", "--ubatch-size", "256"],
+  }
 
 # Variants whose process lifecycle is NOT owned by this script -- each is an
 # already-running, OpenAI-compatible server on this same machine, started
@@ -2521,10 +2541,12 @@ def status():
 
 def choose_variant():
     print("Which model?")
+    me = sys.modules[__name__]
     for key, v in VARIANTS.items():
-        print(f"  {key}) {v['label']}")
+        print(f"  {key}) {v['label']}{model_setup.status(key, me)}")
     for key, v in EXTERNAL_VARIANTS.items():
-        print(f"  {key}) {v['label']}")
+        print(f"  {key}) {v['label']}{model_setup.status(key, me)}")
+    print("  (anything marked missing is offered for download or setup when you pick it)")
     print(f"  auto) Let {ROUTER_NAME} pick -- boots nothing yet, chooses on your first request")
     if remote_apis.REMOTE_VARIANTS:
         print("  -- remote, leaves this machine, needs confirmation --")
@@ -2562,10 +2584,33 @@ def choose_lan():
     return raw in ("y", "yes")
 
 
+def get_ready(key, router_enabled=True):
+    """Download or set up what `key` needs (asking first). Returns router_enabled; exits if not ready."""
+    global QWEN4_BASALT_BIN, QWEN4_PACK
+    if key in remote_apis.REMOTE_VARIANTS:
+        return router_enabled
+    ok, router_enabled = model_setup.ensure(key, sys.modules[__name__], router_enabled)
+    if os.environ.get("QWEN4_GGUF") and "q4" in VARIANTS and VARIANTS["q4"]["model_path"] != os.environ["QWEN4_GGUF"]:
+        VARIANTS["q4"]["model_path"] = os.environ["QWEN4_GGUF"]
+    if not ok:
+        sys.exit(f"'{key}' isn't ready on this machine yet; nothing was started.")
+    if ok == "restart":
+        # Basalt or its pack was just installed: point the qwen4 entry at them.
+        QWEN4_BASALT_BIN = os.environ.get("QWEN4_BASALT_BIN", QWEN4_BASALT_BIN)
+        QWEN4_PACK = os.environ.get("QWEN4_PACK", QWEN4_PACK)
+        cfg = EXTERNAL_VARIANTS["qwen4"]
+        cmd = cfg["launch_cmd"]
+        cmd[0] = QWEN4_BASALT_BIN
+        cmd[cmd.index("--model") + 1] = QWEN4_PACK
+        cfg["launch_cwd"] = os.path.dirname(os.path.dirname(QWEN4_BASALT_BIN))
+    return router_enabled
+
+
 def list_variants():
+    me = sys.modules[__name__]
     for key, v in VARIANTS.items():
-        exists = os.path.exists(v["model_path"])
-        print(f"{key}: {v['label']}  [{'downloaded' if exists else 'MISSING FILE'}]")
+        tag = model_setup.status(key, me).strip() or "[ready]"
+        print(f"{key}: {v['label']}  {tag}")
     for key, v in EXTERNAL_VARIANTS.items():
         up = "up" if external_health_ok(key) else "not running"
         print(f"{key}: {v['label']}  [{up}]")
@@ -2693,6 +2738,8 @@ def main():
                               "by default stop (and Ctrl+C) tear it down so no model is left behind")
     sub.add_parser("status", help="Show what's running")
     sub.add_parser("list", help="List available variants")
+    p_dl = sub.add_parser("download", help="Download or set up what a variant needs, without starting it")
+    p_dl.add_argument("key", choices=list(VARIANTS) + list(EXTERNAL_VARIANTS) + ["router"])
     p_mem = sub.add_parser("memory", help="The memory store: status, export, load, viewer, sleep, backfill, import")
     p_mem.add_argument("what", choices=["status", "export", "viewer", "sleep", "backfill", "import-claudeai",
                                         "import-chatgpt", "import-sources", "exclude", "load"])
@@ -2730,6 +2777,8 @@ def main():
         interactive = key is None and agents is None
         if key is None:
             key = choose_variant()
+        key = model_setup.pick_engine(key)
+        router_enabled = get_ready(key, router_enabled)
         if key == "auto" or key in remote_apis.REMOTE_VARIANTS or key in EXTERNAL_VARIANTS:
             if agents not in (None, 1):
                 sys.exit("Auto-load, remote, and externally-managed variants only support --agents 1.")
@@ -2751,6 +2800,12 @@ def main():
         status()
     elif action == "list":
         list_variants()
+    elif action == "download":
+        if args.key == "router":
+            model_setup._download_files(model_setup.SOURCES["router"], MODELS_DIR)
+        else:
+            get_ready(args.key, router_enabled=False)
+            print(f"'{args.key}' is ready.")
     elif action == "memory":
         memory_command(args.what, args.rest, args.store)
 
